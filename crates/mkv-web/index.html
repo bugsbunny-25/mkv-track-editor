@@ -3,18 +3,52 @@
   <head>
     <meta charset="utf-8" />
     <title>MKV Track Editor</title>
-    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <!-- Pinch zoom stays allowed (WCAG 1.4.4); the UI itself reflows down
+         to 320px wide. -->
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="dark light" />
+    <meta name="theme-color" content="#1e1e1e" />
     <style>
-      html, body { margin: 0; padding: 0; height: 100%; background: #1e1e1e; }
+      html, body {
+        margin: 0;
+        padding: 0;
+        height: 100%;
+        background: #1e1e1e;
+        /* The page itself never scrolls or bounces (no pull-to-refresh);
+           all scrolling happens inside the UI. */
+        overflow: hidden;
+        overscroll-behavior: none;
+      }
       /* Slint sizes the canvas to the window's preferred size via inline
          styles; !important makes it fill the viewport instead, and winit's
          ResizeObserver then relayouts the UI to the real size (including
-         on browser resizes). */
-      canvas { display: block; width: 100vw !important; height: 100vh !important; outline: none; }
+         on browser resizes, rotation and the on-screen keyboard).
+         `dvh` is the *visible* height on mobile browsers; plain `vh`
+         includes the area behind the address bar, which hid the bottom
+         of the UI (the save bar) out of reach. The safe-area insets keep
+         controls clear of notches and the home indicator. */
+      canvas {
+        display: block;
+        position: fixed;
+        top: env(safe-area-inset-top, 0px);
+        left: env(safe-area-inset-left, 0px);
+        width: calc(100vw - env(safe-area-inset-left, 0px) - env(safe-area-inset-right, 0px)) !important;
+        height: calc(100vh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important;
+        height: calc(100dvh - env(safe-area-inset-top, 0px) - env(safe-area-inset-bottom, 0px)) !important;
+        outline: none;
+        /* Touch drags go to the UI's own scroll views instead of the
+           browser (which would claim them for page panning and cancel
+           the pointer events, so lists couldn't be scrolled by touch). */
+        touch-action: none;
+        -webkit-user-select: none;
+        user-select: none;
+        -webkit-tap-highlight-color: transparent;
+      }
     </style>
   </head>
   <body>
-    <canvas id="canvas"></canvas>
+    <canvas id="canvas" aria-label="MKV Track Editor"></canvas>
+    <noscript>MKV Track Editor needs JavaScript and WebAssembly.</noscript>
     <script type="module">
       import init from "./pkg/mkv_web.js";
       init();

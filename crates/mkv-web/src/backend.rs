@@ -288,6 +288,7 @@ impl Backend for WebBackend {
                     let outcome = match progress.phase {
                         JobPhase::Succeeded => Ok(JobOutcome {
                             output_path: progress.output_path.unwrap_or_default(),
+                            in_place: progress.in_place,
                         }),
                         _ => Err(UiError::new(
                             progress.message.unwrap_or_else(|| "job did not complete successfully".to_string()),

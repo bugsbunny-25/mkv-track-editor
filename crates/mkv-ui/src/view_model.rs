@@ -443,11 +443,10 @@ fn sync_mux(b: &Bridge, doc: &Document) {
     b.set_mux_video_options(strings(std::iter::once(auto).chain(names.iter().cloned())));
     b.set_mux_video_index(mux.video_from.map(|i| i as i32 + 1).unwrap_or(0));
     b.set_mux_sources(strings(names));
-    b.set_mux_delete_sources(mux.delete_sources);
 }
 
 fn sync_warnings(b: &Bridge, doc: &Document) {
-    b.set_warnings(strings(doc.warnings.iter().cloned()));
+    b.set_warnings(strings(doc.visible_warnings()));
 }
 
 fn track_row(doc: &Document, i: usize, language_options: &[String]) -> TrackRowData {
@@ -654,6 +653,8 @@ fn sync_job(b: &Bridge, doc: &Document) {
     b.set_busy(busy);
     b.set_progress(progress);
     b.set_status_message(status.into());
+    b.set_delete_sources(doc.delete_sources);
+    b.set_sources_deleted(doc.sources_deleted);
 }
 
 /// After any edit: a finished/failed job no longer describes the document.
@@ -1192,13 +1193,24 @@ fn wire_document(window: &AppWindow, ctx: &Ctx) {
     });
 
     let c = ctx.clone();
-    b.on_mux_delete_toggled(move |delete| {
+    b.on_dismiss_warning(move |i| {
         c.with(|b, st| {
-            if let Some(mux) = st.active.and_then(|i| st.docs.get_mut(i)).and_then(|d| d.mux.as_mut()) {
-                mux.delete_sources = delete;
+            if let Some(doc) = st.active.and_then(|a| st.docs.get_mut(a)) {
+                doc.dismiss_warning(usize::try_from(i).ok());
+                let doc = doc.clone();
+                sync_warnings(b, &doc);
+            }
+        });
+    });
+
+    let c = ctx.clone();
+    b.on_delete_sources_toggled(move |delete| {
+        c.with(|b, st| {
+            if let Some(doc) = st.active.and_then(|i| st.docs.get_mut(i)) {
+                doc.delete_sources = delete;
             }
             if let Some(doc) = st.active_doc() {
-                sync_mux(b, doc);
+                sync_job(b, doc);
             }
         });
     });
@@ -1348,11 +1360,10 @@ fn update_doc(ctx: &Ctx, id: u64, f: impl FnOnce(&mut Document)) {
     });
 }
 
-/// What a save submits: one file's edit, or a mux (plus the sources to
-/// delete once it succeeds).
+/// What a save submits: one file's edit or a mux.
 enum JobInput {
     Edit { source: SourceRef, order: Vec<u64>, edits: Vec<TrackEdit>, remove_attachments: Vec<AttachmentInfo> },
-    Mux { inputs: Vec<(SourceRef, Vec<AttachmentInfo>)>, tracks: Vec<MuxTrack>, delete_after: Vec<SourceRef> },
+    Mux { inputs: Vec<(SourceRef, Vec<AttachmentInfo>)>, tracks: Vec<MuxTrack> },
 }
 
 fn start_job(ctx: &Ctx, id: u64, output: SourceRef) {
@@ -1360,13 +1371,12 @@ fn start_job(ctx: &Ctx, id: u64, output: SourceRef) {
         let i = st.doc_index(id)?;
         let doc = &mut st.docs[i];
         let input = match &doc.mux {
-            Some(mux) => {
+            Some(_) => {
                 let Some((inputs, tracks)) = doc.mux_job() else {
                     doc.job = JobState::Failed { message: "Keep at least one track.".into() };
                     return None;
                 };
-                let delete_after = if mux.delete_sources { inputs.iter().map(|(s, _)| s.clone()).collect() } else { Vec::new() };
-                JobInput::Mux { inputs, tracks, delete_after }
+                JobInput::Mux { inputs, tracks }
             }
             None => {
                 let kept = doc.kept();
@@ -1378,22 +1388,20 @@ fn start_job(ctx: &Ctx, id: u64, output: SourceRef) {
                 }
             }
         };
+        let is_mux = doc.mux.is_some();
+        let delete_after = doc.sources_to_delete(&output);
         doc.job = JobState::Running { job: None, percent: 0 };
         if st.active == Some(i) {
             let doc = doc.clone();
             sync_job(b, &doc);
         }
         sync_nav(b, st);
-        Some(input)
+        Some((input, delete_after, is_mux))
     });
-    let Some(Some(input)) = job_input else {
+    let Some(Some((input, delete_after, is_mux))) = job_input else {
         update_doc(ctx, id, |_| {});
         run_next_in_queue(ctx);
         return;
-    };
-    let delete_after = match &input {
-        JobInput::Mux { delete_after, .. } => delete_after.clone(),
-        JobInput::Edit { .. } => Vec::new(),
     };
 
     let c = ctx.clone();
@@ -1415,15 +1423,17 @@ fn start_job(ctx: &Ctx, id: u64, output: SourceRef) {
             });
             let c_done = c.clone();
             let on_done: UiCallback<JobOutcome> = Box::new(move |result| {
-                let succeeded = result.is_ok();
+                // An in-place edit's output is its source: deleting the
+                // source would delete the result.
+                let delete = matches!(&result, Ok(outcome) if !outcome.in_place) && !delete_after.is_empty();
                 update_doc(&c_done, id, |doc| {
                     doc.job = match result {
                         Ok(_) => JobState::Done { output: output_label, note: String::new() },
                         Err(e) => JobState::Failed { message: e.message },
                     };
                 });
-                if succeeded && !delete_after.is_empty() {
-                    delete_muxed_sources(&c_done, id, delete_after);
+                if delete {
+                    delete_saved_sources(&c_done, id, delete_after, is_mux);
                 }
                 run_next_in_queue(&c_done);
             });
@@ -1442,9 +1452,10 @@ fn start_job(ctx: &Ctx, id: u64, output: SourceRef) {
     }
 }
 
-/// After a mux saved: deletes the sources that went into it, except any
-/// another tab is still saving, and notes the result on the mux tab.
-fn delete_muxed_sources(ctx: &Ctx, id: u64, sources: Vec<SourceRef>) {
+/// After a save: deletes the file(s) the output was made from, except any
+/// another tab is still saving, and notes the result on the tab, which can't
+/// be saved again once its sources are gone.
+fn delete_saved_sources(ctx: &Ctx, id: u64, sources: Vec<SourceRef>, is_mux: bool) {
     let total = sources.len();
     let queue: VecDeque<SourceRef> = ctx
         .with(|_, st| sources.into_iter().filter(|s| !st.busy_reading(s, Some(id))).collect())
@@ -1452,12 +1463,20 @@ fn delete_muxed_sources(ctx: &Ctx, id: u64, sources: Vec<SourceRef>) {
     let skipped = total - queue.len();
     delete_files(ctx, queue, Some(id), 0, Vec::new(), Box::new(move |c, deleted, failures| {
         let plural = |n: usize| if n == 1 { "" } else { "s" };
-        let mut note = format!("Deleted {deleted} source file{}", plural(deleted));
-        let kept = skipped + failures.len();
-        if kept > 0 {
-            note.push_str(&format!(", kept {kept}"));
-        }
+        let note = if !is_mux {
+            if deleted > 0 { "Deleted the original".to_string() } else { "Kept the original".to_string() }
+        } else {
+            let mut note = format!("Deleted {deleted} source file{}", plural(deleted));
+            let kept = skipped + failures.len();
+            if kept > 0 {
+                note.push_str(&format!(", kept {kept}"));
+            }
+            note
+        };
         update_doc(c, id, |doc| {
+            if deleted > 0 {
+                doc.sources_deleted = true;
+            }
             if let JobState::Done { note: n, .. } = &mut doc.job {
                 *n = note;
             }

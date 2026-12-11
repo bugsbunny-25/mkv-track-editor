@@ -258,12 +258,21 @@ export component SettingsView inherits VerticalLayout {
             }
         }
 
-        VerticalLayout {
+        // Scrolls too, so the actions stay reachable in a short window.
+        side := ScrollView {
             width: 360px;
-            spacing: Theme.space-4;
-            PreviewCard { }
-            SettingsActions { }
-            Rectangle { vertical-stretch: 1; }
+            content-height: side-column.height;
+            side-column := VerticalLayout {
+                y: 0;
+                width: side.visible-width;
+                height: max(self.min-height, self.preferred-height);
+                padding-right: Theme.shadow-card-offset;
+                padding-bottom: Theme.shadow-card-offset;
+                spacing: Theme.space-4;
+                alignment: start;
+                PreviewCard { }
+                SettingsActions { }
+            }
         }
     }
 

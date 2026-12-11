@@ -24,7 +24,8 @@ impl JobEntry {
         let phase = if outcome.is_ok() { JobPhase::Succeeded } else { JobPhase::Failed };
         let message = outcome.as_ref().err().map(|e| e.message.clone());
         let output_path = outcome.as_ref().ok().map(|o| o.output_path.clone());
-        self.publish(JobProgress { phase, percent: 100, message, output_path });
+        let in_place = outcome.as_ref().is_ok_and(|o| o.in_place);
+        self.publish(JobProgress { phase, percent: 100, message, output_path, in_place });
     }
 
     pub fn subscribe(&self) -> (JobProgress, broadcast::Receiver<JobProgress>) {
@@ -56,6 +57,7 @@ impl JobRegistry {
                 percent: 0,
                 message: None,
                 output_path: None,
+                in_place: false,
             }),
             cancel: CancellationToken::new(),
         });

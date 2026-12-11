@@ -362,20 +362,24 @@ export component TracksView inherits VerticalLayout {
     spacing: Theme.space-4;
 
     ProfileToolbar { }
-    // One layout whose direction flips, rather than a copy of the list and
-    // inspector for each arrangement: side by side (each scrolling inside
-    // its card) from `lg` up, stacked at natural heights below it.
-    FlexboxLayout {
-        flex-direction: Viewport.lg ? FlexboxLayoutDirection.row : FlexboxLayoutDirection.column;
-        flex-wrap: no-wrap;
-        alignment: stretch;
+    // One grid whose inspector cell moves: beside the list (each scrolling
+    // inside its card) from `lg` up, below it at natural heights otherwise.
+    // Not a FlexboxLayout whose direction flips: in a column flexbox the
+    // inspector's wrapped text makes its height depend on its own width,
+    // which Slint 1.19 reports as a binding loop. Not two arrangements
+    // either: that doubles the generated code for both components.
+    GridLayout {
         spacing: Theme.space-5;
         vertical-stretch: Viewport.lg ? 1 : 0;
         TrackList {
+            row: 0;
+            col: 0;
             horizontal-stretch: 1;
             scrolls: Viewport.lg;
         }
         TrackInspector {
+            row: Viewport.lg ? 0 : 1;
+            col: Viewport.lg ? 1 : 0;
             // A fixed-width side panel; full width when stacked.
             preferred-width: Theme.inspector-width;
             min-width: Viewport.lg ? Theme.inspector-width : 0px;

@@ -26,8 +26,6 @@ pub struct Mux {
     /// The file whose video is kept, chosen by the user. `None` follows the
     /// file of the default audio track.
     pub video_from: Option<usize>,
-    /// Delete the sources that went into the output once it's saved.
-    pub delete_sources: bool,
 }
 
 impl Mux {
@@ -68,7 +66,6 @@ pub fn combine(sources: Vec<SourceRef>, analyses: Vec<FileAnalysis>) -> (FileAna
         tracks: Vec::new(),
         attachments: Vec::new(),
         video_from: None,
-        delete_sources: false,
     };
 
     for (input, analysis) in analyses.into_iter().enumerate() {

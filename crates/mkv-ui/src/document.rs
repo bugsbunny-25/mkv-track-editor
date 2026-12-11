@@ -77,11 +77,18 @@ pub struct Document {
     pub original_language: Option<String>,
     pub rows: Vec<Row>,
     pub warnings: Vec<String>,
+    /// Warnings the user dismissed; they stay hidden while the tab is open.
+    pub dismissed_warnings: Vec<String>,
     pub metadata: NamingMetadata,
     pub output_name: String,
     /// The user typed their own output name; stop auto-updating it.
     pub output_overridden: bool,
     pub job: JobState,
+    /// Delete the file(s) the output was made from once it's saved. On by
+    /// default; never applies to an in-place edit, whose output is its source.
+    pub delete_sources: bool,
+    /// The sources were deleted after a save, so the tab can't be saved again.
+    pub sources_deleted: bool,
     pub info_section: usize,
     pub info_filter: String,
 }
@@ -117,10 +124,13 @@ impl Document {
             profile: config.profiles.first().map(|p| p.name.clone()).unwrap_or_default(),
             rows: Vec::new(),
             warnings: Vec::new(),
+            dismissed_warnings: Vec::new(),
             metadata,
             output_name: String::new(),
             output_overridden: false,
             job: JobState::Idle,
+            delete_sources: true,
+            sources_deleted: false,
             info_section: 0,
             info_filter: String::new(),
             source,
@@ -188,11 +198,46 @@ impl Document {
     }
 
     /// Banner lines for the attachments being removed.
+    /// One notice for all removed image attachments, however many, so a
+    /// file with dozens of them doesn't bury the page under banners.
     fn attachment_notices(&self) -> Vec<String> {
-        self.removed_attachments()
-            .iter()
-            .map(|a| format!("The image attachment \u{201c}{}\u{201d} will be removed.", a.file_name))
-            .collect()
+        let names: Vec<String> =
+            self.removed_attachments().iter().map(|a| format!("\u{201c}{}\u{201d}", a.file_name)).collect();
+        match names.as_slice() {
+            [] => Vec::new(),
+            [one] => vec![format!("The image attachment {one} will be removed.")],
+            many => vec![format!("{} image attachments will be removed: {}.", many.len(), many.join(", "))],
+        }
+    }
+
+    /// The files to delete once a save to `output` succeeds: none when the
+    /// option is off; otherwise the source, or for a mux the files the
+    /// output takes tracks from (not those none of whose tracks are kept).
+    /// Never the output itself. (An in-place edit is caught again when the
+    /// job reports it, since two paths can name the same file.)
+    pub fn sources_to_delete(&self, output: &SourceRef) -> Vec<SourceRef> {
+        if !self.delete_sources {
+            return Vec::new();
+        }
+        let sources = match &self.mux {
+            Some(_) => self.mux_job().map(|(inputs, _)| inputs.into_iter().map(|(s, _)| s).collect()).unwrap_or_default(),
+            None => vec![self.source.clone()],
+        };
+        sources.into_iter().filter(|s| s != output).collect()
+    }
+
+    /// The warnings the user hasn't dismissed.
+    pub fn visible_warnings(&self) -> Vec<String> {
+        self.warnings.iter().filter(|w| !self.dismissed_warnings.contains(w)).cloned().collect()
+    }
+
+    /// Hides one visible warning (by its index among them), or all of them.
+    pub fn dismiss_warning(&mut self, index: Option<usize>) {
+        let visible = self.visible_warnings();
+        match index {
+            Some(i) => self.dismissed_warnings.extend(visible.get(i).cloned()),
+            None => self.dismissed_warnings.extend(visible),
+        }
     }
 
     /// Title for the document header: "Title (Year)" from the naming
@@ -608,6 +653,9 @@ impl Document {
 
     /// Checks that would otherwise only fail once the job is running.
     pub fn validate_for_save(&self) -> Result<(), String> {
+        if self.sources_deleted {
+            return Err("The original file was deleted after saving; open the saved file to edit it again.".into());
+        }
         if !self.rows.iter().any(|r| r.keep) {
             return Err("Keep at least one track.".into());
         }
@@ -831,6 +879,55 @@ mod tests {
     }
 
     #[test]
+    fn many_image_attachments_share_one_notice() {
+        let config = AppConfig::default();
+        let mut a = with_cover_art();
+        for id in 3..10 {
+            a.probe.attachments.push(AttachmentInfo {
+                id,
+                uid: 900 + id,
+                file_name: format!("cover{id}.png"),
+                mime_type: "image/png".into(),
+                size: 1,
+            });
+        }
+        let source = SourceRef::LocalPath("/lib/Movie.2020.1080p.BluRay.x264-GRP.mkv".into());
+        let doc = Document::open(1, source, a, &config);
+        let notices: Vec<&String> = doc.warnings.iter().filter(|w| w.contains("attachment")).collect();
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert!(notices[0].starts_with("8 image attachments will be removed"), "{}", notices[0]);
+        assert!(notices[0].contains("cover.jpg") && notices[0].contains("cover9.png"));
+    }
+
+    #[test]
+    fn dismissed_warnings_stay_hidden() {
+        let config = AppConfig::default();
+        let source = SourceRef::LocalPath("/lib/Movie.2020.1080p.BluRay.x264-GRP.mkv".into());
+        let mut doc = Document::open(1, source, with_cover_art(), &config);
+        doc.warnings.push("Another warning".into());
+        let before = doc.visible_warnings();
+        assert!(before.len() >= 2);
+
+        doc.dismiss_warning(Some(0));
+        assert_eq!(doc.visible_warnings(), before[1..]);
+        // Re-applying the profile brings back the same warnings, still dismissed.
+        doc.apply_profile(&config);
+        assert!(!doc.visible_warnings().contains(&before[0]));
+
+        doc.dismiss_warning(None);
+        assert!(doc.visible_warnings().is_empty());
+    }
+
+    #[test]
+    fn deleting_the_original_is_on_by_default_and_blocks_resaving() {
+        let (mut doc, _) = open();
+        assert!(doc.delete_sources);
+        assert!(doc.validate_for_save().is_ok());
+        doc.sources_deleted = true;
+        assert!(doc.validate_for_save().unwrap_err().contains("deleted"));
+    }
+
+    #[test]
     fn cover_art_tracks_and_image_attachments_are_removed() {
         let config = AppConfig::default();
         let source = SourceRef::LocalPath("/lib/Movie.2020.1080p.BluRay.x264-GRP.mkv".into());
@@ -978,6 +1075,30 @@ mod tests {
         assert!(doc.has_changes());
         // Naming comes from the file the video is taken from.
         assert_eq!(doc.metadata.release_group, "GRP");
+    }
+
+    #[test]
+    fn delete_after_saving_covers_only_the_files_the_output_uses() {
+        let output = SourceRef::LocalPath("/out/Movie (2020).mkv".into());
+
+        // One file: its source, unless the option is off or the output is
+        // the source itself (saving over the original).
+        let (mut doc, _) = open();
+        assert_eq!(doc.sources_to_delete(&output), [doc.source.clone()]);
+        assert!(doc.sources_to_delete(&doc.source.clone()).is_empty());
+        doc.delete_sources = false;
+        assert!(doc.sources_to_delete(&output).is_empty());
+
+        // A mux: both files while each gives a track...
+        let (mut doc, config) = open_mux();
+        let sources = doc.mux.as_ref().unwrap().sources.clone();
+        let mut both = doc.sources_to_delete(&output);
+        both.sort_by_key(|s| sources.iter().position(|x| x == s));
+        assert_eq!(both, sources);
+        // ...but a file none of whose tracks are kept is left alone.
+        let subs_of_file_1 = row_of(&doc, 2);
+        doc.set_keep(subs_of_file_1, false, &config);
+        assert_eq!(doc.sources_to_delete(&output), [sources[1].clone()]);
     }
 
     #[test]

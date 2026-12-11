@@ -15,3 +15,6 @@ uuid.workspace = true
 [target.'cfg(target_family = "wasm")'.dependencies]
 getrandom = { workspace = true, features = ["wasm_js"] }
 uuid = { workspace = true, features = ["js"] }
+
+[dev-dependencies]
+serde_json.workspace = true
