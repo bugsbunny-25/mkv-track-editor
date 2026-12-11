@@ -382,14 +382,14 @@ mod tests {
         let without_tmdb = render_file_name(&naming, &meta, &summary()).unwrap();
         assert_eq!(
             without_tmdb.text,
-            "The Matrix (1999) - [Remux-2160p][DV HDR10][TrueHD Atmos 7.1][h265]-FraMeSToR.mkv"
+            "The Matrix (1999) - [Remux-2160p][DV HDR10][TrueHD Atmos 7.1][h265][10bit]-FraMeSToR.mkv"
         );
         assert!(without_tmdb.unknown_tokens.is_empty());
 
         meta.tmdb_id = "603".into();
         assert_eq!(
             render_file_name(&naming, &meta, &summary()).unwrap().text,
-            "The Matrix (1999) [tmdbid-603] - [Remux-2160p][DV HDR10][TrueHD Atmos 7.1][h265]-FraMeSToR.mkv"
+            "The Matrix (1999) [tmdbid-603] - [Remux-2160p][DV HDR10][TrueHD Atmos 7.1][h265][10bit]-FraMeSToR.mkv"
         );
     }
 
@@ -408,7 +408,7 @@ mod tests {
         // CleanTitle drops the colon; Edition Tags are used verbatim.
         assert_eq!(
             name,
-            "Mission Impossible – Dead Reckoning Part One (2023) [tmdbid-575264] - Director's Cut [IMAX Enhanced Hybrid][WEBDL-2160p][DV HDR10][TrueHD Atmos 7.1][h265]-FLUX.mkv"
+            "Mission Impossible – Dead Reckoning Part One (2023) [tmdbid-575264] - Director's Cut [IMAX Enhanced Hybrid][WEBDL-2160p][DV HDR10][TrueHD Atmos 7.1][h265][10bit]-FLUX.mkv"
         );
     }
 
@@ -456,7 +456,114 @@ mod tests {
         let meta = NamingMetadata::from_file_name("Movie.2023.Hybrid.2160p.AMZN.WEB-DL.DV.mkv", &naming);
         assert_eq!(meta.custom_formats, "Hybrid AMZN");
         let name = render_file_name(&naming, &meta, &summary()).unwrap().text;
-        assert_eq!(name, "Movie (2023) - [Hybrid AMZN][WEBDL-2160p][DV HDR10][TrueHD Atmos 7.1][h265].mkv");
+        assert_eq!(name, "Movie (2023) - [Hybrid AMZN][WEBDL-2160p][DV HDR10][TrueHD Atmos 7.1][h265][10bit].mkv");
+    }
+
+    /// Guards the default rules against regex-engine changes (fancy-regex
+    /// changes backtracking semantics between minor versions): each rule
+    /// matches a sample release name, and evaluating every rule never
+    /// errors (an error, like hitting the backtrack limit, would silently
+    /// read as "no match").
+    #[test]
+    fn release_only_descriptors_and_bit_depth_reach_the_name() {
+        let naming = NamingConfig::default();
+        let meta = NamingMetadata::from_file_name("Movie.2023.1080p.AMZN.WEB-DL.DS4K.DDP5.1.H.265-GRP.mkv", &naming);
+        assert_eq!(meta.custom_formats, "DS4K AMZN");
+        let mut s = summary();
+        s.video.as_mut().unwrap().resolution = Some("1080p".into());
+        s.video.as_mut().unwrap().bit_depth = Some(8);
+        let name = render_file_name(&naming, &meta, &s).unwrap().text;
+        assert_eq!(name, "Movie (2023) - [DS4K AMZN][WEBDL-1080p][DV HDR10][TrueHD Atmos 7.1][h265][8bit]-GRP.mkv");
+
+        // Unknown bit depth: the whole `[…bit]` group goes, no stray "bit".
+        s.video.as_mut().unwrap().bit_depth = None;
+        let name = render_file_name(&naming, &meta, &s).unwrap().text;
+        assert_eq!(name, "Movie (2023) - [DS4K AMZN][WEBDL-1080p][DV HDR10][TrueHD Atmos 7.1][h265]-GRP.mkv");
+
+        for (file, format) in [
+            ("Movie.2023.2160p.AI.Upscaled.WEB-DL-GRP.mkv", "Upscaled"),
+            ("Movie.2023.2160p.4K.Upscale.WEB-DL-GRP.mkv", "Upscaled"),
+            ("Movie.2023.1080p.Regraded.BluRay-GRP.mkv", "Regraded"),
+            ("Movie.2012.HFR.2160p.BluRay-GRP.mkv", "HFR"),
+        ] {
+            assert_eq!(detect_custom_formats(&naming, file), [format], "{file}");
+        }
+        assert!(detect_custom_formats(&naming, "The.Hybrids.Downscaled.Story.2020.1080p.mkv").is_empty());
+    }
+
+    #[test]
+    fn every_default_streaming_service_rule_matches_and_never_errors() {
+        let naming = NamingConfig::default();
+        let samples = [
+            ("AMZN", "Movie.2023.1080p.AMZN.WEB-DL.mkv"),
+            ("ATV", "Movie.2023.1080p.ATV.WEB-DL.mkv"),
+            ("ATVP", "Movie.2023.1080p.ATVP.WEB-DL.mkv"),
+            ("BCORE", "Movie.2023.1080p.BCORE.WEB-DL.mkv"),
+            ("CRiT", "Movie.1960.1080p.CRiT.WEB-DL.mkv"),
+            ("DSNP", "Movie.2023.2160p.DSNP.WEB-DL.mkv"),
+            ("PLAY", "Movie.2023.1080p.PLAY.WEB-DL.mkv"),
+            ("PLAY", "Movie (2023) - [PLAY][WEBDL-1080p].mkv"),
+            ("HBO", "Movie.2021.1080p.HBO.WEB-DL.mkv"),
+            ("HBO", "Movie (2021) - [HBO][WEBDL-1080p].mkv"),
+            ("HMAX", "Movie.2021.2160p.HMAX.WEB-DL.mkv"),
+            ("HMAX", "Movie (2021) - [HMAX][WEBDL-2160p].mkv"),
+            ("Hulu", "Movie.2019.1080p.Hulu.WEB-DL.mkv"),
+            ("IMF", "Movie.2019.2160p.IMF.WEBRip.mkv"),
+            ("iT", "Movie.2019.1080p.iT.WEB-DL.mkv"),
+            ("iT", "Movie (2019) - [iT][WEBDL-1080p].mkv"),
+            ("MAX", "Movie.2024.2160p.MAX.WEB-DL.mkv"),
+            ("MAX", "Movie (2024) - [MAX][WEBDL-2160p].mkv"),
+            ("MA", "Movie.2019.1080p.MA.WEB-DL.mkv"),
+            ("NF", "Movie.2023.1080p.NF.WEB-DL.mkv"),
+            ("PMTP", "Movie.2023.1080p.PMTP.WEB-DL.mkv"),
+            ("PCOK", "Movie.2023.1080p.PCOK.WEB-DL.mkv"),
+            ("ROKU", "Movie.2023.1080p.ROKU.WEB-DL.mkv"),
+            ("STAN", "Movie.2023.1080p.STAN.WEB-DL.mkv"),
+            ("STAN", "Movie (2023) - [STAN][WEBDL-1080p].mkv"),
+            ("IP", "Show.S01E01.1080p.iP.WEB-DL.mkv"),
+            ("ITVX", "Show.S01E01.1080p.ITVX.WEB-DL.mkv"),
+            ("ITVX", "Show (2023) - [ITVX][WEBDL-1080p].mkv"),
+            ("MY5", "Show.S01E01.1080p.MY5.WEB-DL.mkv"),
+            ("NOW", "Show.S01E01.1080p.NOW.WEB-DL.mkv"),
+            ("NOW", "Show (2023) - [NOW][WEBDL-1080p].mkv"),
+            ("CRAV", "Movie.2023.1080p.CRAV.WEB-DL.mkv"),
+            ("CRAV", "Movie (2023) - [CRAV][WEBDL-1080p].mkv"),
+            ("HTSR", "Movie.2022.Telugu.1080p.HS.WEB-DL.mkv"),
+            ("HTSR", "Movie.2024.Telugu.1080p.JioHotstar.WEB-DL.mkv"),
+            ("JC", "Movie.2023.Hindi.1080p.JC.WEB-DL.mkv"),
+            ("JC", "Movie (2023) - [JC][WEBDL-1080p].mkv"),
+            ("JC", "Movie.2023.Hindi.1080p.JioCinema.WEB-DL.mkv"),
+            ("ZEE5", "Movie.2023.Hindi.1080p.ZEE5.WEB-DL.mkv"),
+            ("SONYLIV", "Movie.2024.Telugu.1080p.SLIV.WEB-DL.mkv"),
+            ("SUNNXT", "Movie.2024.Tamil.1080p.SNXT.WEB-DL.mkv"),
+            ("AHA", "Movie.2024.Telugu.1080p.AHA.WEB-DL.mkv"),
+            ("AHA", "Movie (2024) - [AHA][WEBDL-1080p].mkv"),
+        ];
+        for (i, rule) in naming.streaming_services.iter().enumerate() {
+            let re = rule.regex().unwrap_or_else(|e| panic!("rule {i} ({}) doesn't compile: {e}", rule.tag));
+            assert!(
+                samples.iter().any(|(tag, name)| *tag == rule.tag && re.is_match(name).unwrap()),
+                "rule {i} ({}: {}) matches none of its samples",
+                rule.tag,
+                rule.pattern
+            );
+        }
+        for (tag, name) in samples {
+            assert_eq!(detect_streaming_service(&naming, name).as_deref(), Some(tag), "{name}");
+        }
+
+        // Long names that match nothing, with the repetition the
+        // look-arounds scan over, still evaluate without an error.
+        let long_names = [
+            format!("{}.2023.2160p.BluRay.REMUX.mkv", "Some.Very.Long.Title".repeat(40)),
+            format!("Movie.2023.{}.WEB.mkv", "1080p.".repeat(200)),
+            format!("Movie.2023.DTS-HD.MA.{}.mkv", "web ".repeat(200)),
+        ];
+        for name in &long_names {
+            for rule in &naming.streaming_services {
+                assert!(rule.regex().unwrap().is_match(name).is_ok(), "{} errors on a long name", rule.tag);
+            }
+        }
     }
 
     #[test]
@@ -476,7 +583,7 @@ mod tests {
         s.audio.as_mut().unwrap().channels = Some("5.1".into());
         assert_eq!(
             render_file_name(&naming, &meta, &s).unwrap().text,
-            "Doctor Who (2005) - S01E02 - The End of the World [Bluray-1080p][DTS 5.1][x264]-SHORTBREHD.mkv"
+            "Doctor Who (2005) - S01E02 - The End of the World [Bluray-1080p][DTS 5.1][x264][10bit]-SHORTBREHD.mkv"
         );
     }
 

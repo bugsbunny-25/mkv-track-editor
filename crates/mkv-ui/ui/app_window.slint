@@ -11,6 +11,7 @@
 import "fonts/Outfit.ttf";
 import "fonts/PlusJakartaSans.ttf";
 
+import { ScrollView } from "std-widgets.slint";
 import { Theme, Tone, Viewport, Icons, Banner, EmptyState, DotGrid } from "components/index.slint";
 import { Bridge, DocTabData, TrackRowData, InfoRowData, DirRow, BadgeData, TrackKind, DropState } from "bridge.slint";
 import { AppBar } from "views/app_bar.slint";
@@ -27,7 +28,11 @@ export component AppWindow inherits Window {
     preferred-height: 820px;
     // Reflows down to 320px wide (WCAG 1.4.10) with no horizontal overflow.
     min-width: 320px;
-    min-height: 480px;
+    // Low on purpose: every page scrolls when it doesn't fit, and in a
+    // browser the window can't be taller than the viewport (a phone in
+    // landscape, or with the on-screen keyboard open) — a larger minimum
+    // lays the UI out taller than the screen and cuts off its bottom.
+    min-height: 240px;
     background: Theme.canvas;
     default-font-size: Theme.font-body;
     default-font-family: Theme.family-body;
@@ -56,15 +61,22 @@ export component AppWindow inherits Window {
 
         if Bridge.show-settings: SettingsView { vertical-stretch: 1; }
         if !Bridge.show-settings && Bridge.show-browser: VolumeBrowser { vertical-stretch: 1; }
-        if !Bridge.show-settings && !Bridge.show-browser && Bridge.active-tab < 0: EmptyState {
+        // Centred when it fits; scrolls on short screens.
+        if !Bridge.show-settings && !Bridge.show-browser && Bridge.active-tab < 0: empty-page := ScrollView {
             vertical-stretch: 1;
-            icon: Icons.movie;
-            title: "Open an MKV file to get started";
-            message: (Bridge.native-dialogs ? "Drop MKV files here or open them. " : "")
-                + "Each file opens in its own tab with your default profile applied. Nothing is re-encoded.";
-            action-text: "Open files";
-            action-icon: Icons.plus;
-            action => { Bridge.open-requested(); }
+            content-height: empty.height;
+            empty := EmptyState {
+                y: 0;
+                width: empty-page.visible-width;
+                height: max(empty-page.visible-height, self.min-height);
+                icon: Icons.movie;
+                title: "Open an MKV file to get started";
+                message: (Bridge.native-dialogs ? "Drop MKV files here or open them. " : "")
+                    + "Each file opens in its own tab with your default profile applied. Nothing is re-encoded.";
+                action-text: "Open files";
+                action-icon: Icons.plus;
+                action => { Bridge.open-requested(); }
+            }
         }
         if !Bridge.show-settings && !Bridge.show-browser && Bridge.active-tab >= 0: DocumentView { vertical-stretch: 1; }
     }

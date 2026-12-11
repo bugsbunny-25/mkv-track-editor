@@ -175,6 +175,13 @@ export global Theme {
     out property <length> nav-item-height: touch-target + shadow-sticker;
     // Height of a scrolling panel (media info) when the page itself scrolls.
     out property <length> compact-panel-height: 520px;
+    // Smallest height a filling page (tracks, media info, naming) shrinks
+    // to before the document scrolls instead.
+    out property <length> fill-page-min-height: 360px;
+    // Smallest height of the library's file list before the page scrolls.
+    out property <length> browser-list-min-height: 260px;
+    // Expanded warnings scroll inside a box this tall.
+    out property <length> warnings-max-height: 220px;
 
     // --- motion ------------------------------------------------------------
     out property <duration> duration-fast: 150ms;

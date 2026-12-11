@@ -96,8 +96,10 @@ pub async fn execute_plan(
         percent: 0,
         message: None,
         output_path: None,
+        in_place: false,
     });
 
+    let in_place = same_file(&plan.source_path, &plan.output_path);
     match self::plan::classify(original, plan) {
         ExecutionStrategy::MetadataOnly => {
             tracing::info!(source = %plan.source_path, "taking mkvpropedit fast path (metadata-only edit)");
@@ -107,7 +109,7 @@ pub async fn execute_plan(
             // mkvmerge reads the source while writing the output; writing
             // over the input would destroy it. (The mkvpropedit path above
             // legitimately edits in place.)
-            if same_file(&plan.source_path, &plan.output_path) {
+            if in_place {
                 return Err(CoreError::InvalidPlan(
                     "removing or reordering tracks needs a new output file; choose a different name or folder"
                         .into(),
@@ -121,6 +123,7 @@ pub async fn execute_plan(
                     percent: pct,
                     message: None,
                     output_path: None,
+                    in_place: false,
                 });
             });
             remux::run(runner, plan, sink).await?;
@@ -129,6 +132,7 @@ pub async fn execute_plan(
 
     Ok(JobOutcome {
         output_path: plan.output_path.clone(),
+        in_place,
     })
 }
 
@@ -149,21 +153,22 @@ pub async fn execute_mux(
     }
 
     let on_progress = std::sync::Arc::new(on_progress);
-    on_progress(JobProgress { phase: JobPhase::Running, percent: 0, message: None, output_path: None });
+    on_progress(JobProgress { phase: JobPhase::Running, percent: 0, message: None, output_path: None, in_place: false });
     tracing::info!(inputs = plan.inputs.len(), output = %plan.output_path, "running mkvmerge mux");
     let sink: ProgressSink = Box::new(move |pct: u8| {
-        on_progress(JobProgress { phase: JobPhase::Running, percent: pct, message: None, output_path: None });
+        on_progress(JobProgress { phase: JobPhase::Running, percent: pct, message: None, output_path: None, in_place: false });
     });
     mux::run(runner, plan, sink).await?;
 
     Ok(JobOutcome {
         output_path: plan.output_path.clone(),
+        in_place: false,
     })
 }
 
 /// Compares canonicalized paths when both exist (catches `./a.mkv` vs
 /// `/dir/a.mkv`, symlinks), falling back to a plain string comparison.
-fn same_file(a: &str, b: &str) -> bool {
+pub(crate) fn same_file(a: &str, b: &str) -> bool {
     match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
         (Ok(a), Ok(b)) => a == b,
         _ => a == b,
@@ -209,10 +214,50 @@ mod tests {
         assert!(err.to_string().contains("new output file"), "{err}");
         assert!(runner.calls.lock().unwrap().is_empty());
 
-        // Metadata-only onto the same path → in-place mkvpropedit is fine.
+        // Metadata-only onto the same path → in-place mkvpropedit is fine,
+        // and the outcome says so: the UI must then never delete the source.
         let plan = RemuxPlan { kept_track_order: vec![0, 1], edits: vec![edit(0), edit(1)], ..plan };
-        execute_plan(&runner, &original, &plan, Box::new(|_| {})).await.unwrap();
+        let outcome = execute_plan(&runner, &original, &plan, Box::new(|_| {})).await.unwrap();
         assert_eq!(runner.calls.lock().unwrap().len(), 1);
+        assert!(outcome.in_place);
+    }
+
+    #[tokio::test]
+    async fn a_new_output_is_not_in_place_even_via_another_spelling() {
+        let dir = tempfile::tempdir().unwrap();
+        let source = dir.path().join("a.mkv");
+        std::fs::write(&source, b"not really matroska").unwrap();
+        let track = TrackInfo {
+            id: 0,
+            uid: 10,
+            track_type: TrackType::Audio,
+            codec: "AAC".into(),
+            language: None,
+            name: None,
+            flags: TrackFlags::default(),
+        };
+        let edit = TrackEdit { id: 0, uid: 10, track_type: TrackType::Audio, name: None, language: None, flags: TrackFlags::default() };
+        let original = ProbeResult { container: ContainerInfo::default(), tracks: vec![track], attachments: vec![] };
+        let runner = MockProcessRunner::default();
+        let plan = |output: &std::path::Path| RemuxPlan {
+            source_path: source.to_string_lossy().into_owned(),
+            output_path: output.to_string_lossy().into_owned(),
+            kept_track_order: vec![0],
+            edits: vec![edit.clone()],
+            remove_attachments: vec![],
+        };
+
+        // A different file: copied, then edited; not in place.
+        let outcome = execute_plan(&runner, &original, &plan(&dir.path().join("b.mkv")), Box::new(|_| {})).await.unwrap();
+        assert!(!outcome.in_place);
+        assert!(dir.path().join("b.mkv").exists());
+
+        // The source through another path spelling (`dir/./a.mkv`): the
+        // same file, so in place, and never copied onto itself (which
+        // would truncate it).
+        let outcome = execute_plan(&runner, &original, &plan(&dir.path().join(".").join("a.mkv")), Box::new(|_| {})).await.unwrap();
+        assert!(outcome.in_place);
+        assert_eq!(std::fs::read(&source).unwrap(), b"not really matroska");
     }
 
     #[tokio::test]

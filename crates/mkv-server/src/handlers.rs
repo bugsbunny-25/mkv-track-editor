@@ -225,6 +225,7 @@ async fn run_job(entry: Arc<JobEntry>, work: impl Future<Output = Result<JobOutc
         percent: 0,
         message: None,
         output_path: None,
+        in_place: false,
     });
 
     let outcome = tokio::select! {

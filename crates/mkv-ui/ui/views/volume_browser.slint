@@ -4,7 +4,7 @@
 // folders) to mux them into one file or delete them; deleting always asks
 // first.
 
-import { ListView } from "std-widgets.slint";
+import { ListView, ScrollView } from "std-widgets.slint";
 import {
     Theme, Tone, Viewport, Icons, Icon, IconTile, Button, IconButton, ButtonVariant, Card, Divider, NavItem, Toggle,
     DisplayText, AccentMark, BodyText, LabelText, SecondaryText, CaptionText,
@@ -64,6 +64,8 @@ component DeleteConfirm inherits Rectangle {
 // Actions for the ticked files.
 component SelectionBar inherits HorizontalLayout {
     spacing: Theme.space-2;
+    // Room for the primary button's hard shadow.
+    padding-right: Theme.shadow-pop-offset;
     VerticalLayout {
         alignment: center;
         horizontal-stretch: 1;
@@ -97,7 +99,7 @@ component SelectionBar inherits HorizontalLayout {
     }
 }
 
-export component VolumeBrowser inherits VerticalLayout {
+component BrowserBody inherits VerticalLayout {
     padding: Viewport.gutter;
     spacing: Theme.space-4;
 
@@ -179,6 +181,8 @@ export component VolumeBrowser inherits VerticalLayout {
             Divider { }
             ListView {
                 vertical-stretch: 1;
+                // Enough for a few rows; on shorter screens the page scrolls.
+                min-height: Theme.browser-list-min-height;
                 for entry in Bridge.browse-entries: HorizontalLayout {
                     padding-left: Theme.space-2;
                     padding-right: Theme.space-2;
@@ -211,6 +215,20 @@ export component VolumeBrowser inherits VerticalLayout {
                     }
                 }
             }
+        }
+    }
+}
+
+// The list fills the free height and scrolls inside its card; when the
+// window is too short for that (a phone in landscape, or the delete prompt
+// taking room), the whole page scrolls instead, so nothing is cut off.
+export component VolumeBrowser inherits Rectangle {
+    page := ScrollView {
+        content-height: body.height;
+        body := BrowserBody {
+            y: 0;
+            width: page.visible-width;
+            height: max(page.visible-height, self.min-height);
         }
     }
 }

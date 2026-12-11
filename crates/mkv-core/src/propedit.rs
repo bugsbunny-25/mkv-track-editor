@@ -49,7 +49,7 @@ pub fn build_args(target_path: &str, plan: &RemuxPlan) -> Vec<String> {
 /// (a plain byte copy, not a remux) when they differ, then edits the copy's
 /// track headers in place with `mkvpropedit`.
 pub async fn run(runner: &dyn ProcessRunner, plan: &RemuxPlan) -> Result<ProcessOutput, CoreError> {
-    if plan.source_path != plan.output_path {
+    if !crate::same_file(&plan.source_path, &plan.output_path) {
         tokio::fs::copy(&plan.source_path, &plan.output_path).await?;
     }
     let args = build_args(&plan.output_path, plan);

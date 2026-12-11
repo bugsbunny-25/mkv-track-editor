@@ -1,7 +1,7 @@
 // Top bar: brand, one chip per open file (Slint's TabWidget only supports a
 // static set of tabs, while files are opened and closed dynamically), and
 // global actions. The tabs sit in a horizontally scrolling strip so any
-// number of open files never widens the window.
+// number of open files never widens the window; the actions stay pinned.
 
 import { Palette } from "std-widgets.slint";
 import {
@@ -162,11 +162,13 @@ export component AppBar inherits Rectangle {
             }
         }
 
-        // Scrolls sideways when the tabs don't fit; takes the free width.
+        // Tabs shrink towards their minimum width first (so each keeps its
+        // close button in view), then the strip scrolls sideways; takes the
+        // free width.
         tab-strip := Flickable {
             horizontal-stretch: 1;
             min-width: 0;
-            content-width: max(self.width, tab-row.preferred-width);
+            content-width: max(self.width, tab-row.min-width);
             content-height: self.height;
 
             tab-row := HorizontalLayout {
@@ -185,24 +187,27 @@ export component AppBar inherits Rectangle {
                     clicked => { Bridge.select-tab(i); }
                     close => { Bridge.close-tab(i); }
                 }
-                VerticalLayout {
-                    alignment: center;
-                    IconButton {
-                        icon: Icons.plus;
-                        enabled: !Bridge.loading;
-                        accessible-name: "Open files";
-                        clicked => { Bridge.open-requested(); }
-                    }
-                }
-                VerticalLayout {
-                    alignment: center;
-                    IconButton {
-                        icon: Icons.mux;
-                        enabled: !Bridge.loading;
-                        accessible-name: "Mux files into one";
-                        clicked => { Bridge.mux-requested(); }
-                    }
-                }
+            }
+        }
+
+        // Outside the strip, so they stay reachable however many files
+        // are open.
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.plus;
+                enabled: !Bridge.loading;
+                accessible-name: "Open files";
+                clicked => { Bridge.open-requested(); }
+            }
+        }
+        VerticalLayout {
+            alignment: center;
+            IconButton {
+                icon: Icons.mux;
+                enabled: !Bridge.loading;
+                accessible-name: "Mux files into one";
+                clicked => { Bridge.mux-requested(); }
             }
         }
 

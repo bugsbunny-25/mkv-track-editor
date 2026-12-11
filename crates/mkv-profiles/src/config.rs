@@ -233,23 +233,61 @@ pub struct NamingConfig {
     pub streaming_services: Vec<StreamingService>,
 }
 
-pub const DEFAULT_MOVIE_FORMAT: &str = "{Movie CleanTitle} {(Release Year)} [tmdbid-{TmdbId}] - {Edition Tags }{[Custom Formats]}{[Quality Full]}{[MediaInfo 3D]}{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[Mediainfo VideoCodec]}{-Release Group}";
-pub const DEFAULT_EPISODE_FORMAT: &str = "{Series TitleYear} - S{season:00}E{episode:00} - {Episode CleanTitle} [{Custom Formats }{Quality Full}]{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[MediaInfo VideoCodec]}{-Release Group}";
+pub const DEFAULT_MOVIE_FORMAT: &str = "{Movie CleanTitle} {(Release Year)} [tmdbid-{TmdbId}] - {Edition Tags }{[Custom Formats]}{[Quality Full]}{[MediaInfo 3D]}{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[Mediainfo VideoCodec]}[{MediaInfo VideoBitDepth}bit]{-Release Group}";
+pub const DEFAULT_EPISODE_FORMAT: &str = "{Series TitleYear} - S{season:00}E{episode:00} - {Episode CleanTitle} [{Custom Formats }{Quality Full}]{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[MediaInfo VideoCodec]}[{MediaInfo VideoBitDepth}bit]{-Release Group}";
+
+/// Defaults of earlier versions. A saved config that still has one of these
+/// unchanged is moved to the current default when it's loaded, so users who
+/// never customized naming get the new descriptors too.
+const PREVIOUS_MOVIE_FORMATS: &[&str] = &["{Movie CleanTitle} {(Release Year)} [tmdbid-{TmdbId}] - {Edition Tags }{[Custom Formats]}{[Quality Full]}{[MediaInfo 3D]}{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[Mediainfo VideoCodec]}{-Release Group}"];
+const PREVIOUS_EPISODE_FORMATS: &[&str] = &["{Series TitleYear} - S{season:00}E{episode:00} - {Episode CleanTitle} [{Custom Formats }{Quality Full}]{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[MediaInfo VideoCodec]}{-Release Group}"];
+const PREVIOUS_CUSTOM_FORMATS: &[&[(&str, &str)]] = &[&[
+    ("IMAX Enhanced", r"(?i)\bimax[ ._-]?enhanced\b"),
+    ("Hybrid", r"(?i)\bhybrid\b"),
+]];
+
+/// Release-name descriptors that the file's own tracks can't reveal (how
+/// the video was mastered or processed), so they're carried over from the
+/// source name into `{Custom Formats}` for Radarr/Sonarr to score.
+fn default_custom_formats() -> Vec<CustomFormat> {
+    [
+        ("IMAX Enhanced", r"(?i)\bimax[ ._-]?enhanced\b"),
+        ("Hybrid", r"(?i)\bhybrid\b"),
+        ("DS4K", r"(?i)\b(ds4k|4k[ ._-]?downscaled?)\b"),
+        ("Upscaled", r"(?i)\b(upscaled?|ai[ ._-]?upscaled?|[2-8]k[ ._-]?upscaled?)\b"),
+        ("Regraded", r"(?i)\bregrad(e|ed)\b"),
+        ("HFR", r"(?i)\bhfr\b"),
+    ]
+    .into_iter()
+    .map(|(name, pattern)| CustomFormat { name: name.into(), pattern: pattern.into() })
+    .collect()
+}
+
+impl NamingConfig {
+    /// Moves naming settings still at an earlier version's default to the
+    /// current one; anything the user changed is left alone.
+    pub fn upgrade_old_defaults(&mut self) {
+        if PREVIOUS_MOVIE_FORMATS.contains(&self.movie_format.as_str()) {
+            self.movie_format = DEFAULT_MOVIE_FORMAT.into();
+        }
+        if PREVIOUS_EPISODE_FORMATS.contains(&self.episode_format.as_str()) {
+            self.episode_format = DEFAULT_EPISODE_FORMAT.into();
+        }
+        let current: Vec<(&str, &str)> =
+            self.custom_formats.iter().map(|cf| (cf.name.as_str(), cf.pattern.as_str())).collect();
+        if PREVIOUS_CUSTOM_FORMATS.iter().any(|old| *old == current.as_slice()) {
+            self.custom_formats = default_custom_formats();
+        }
+    }
+}
 
 impl Default for NamingConfig {
     fn default() -> Self {
-        let cf = |name: &str, pattern: &str| CustomFormat {
-            name: name.into(),
-            pattern: pattern.into(),
-        };
         Self {
             movie_format: DEFAULT_MOVIE_FORMAT.into(),
             episode_format: DEFAULT_EPISODE_FORMAT.into(),
             colon_replacement: ColonReplacement::Smart,
-            custom_formats: vec![
-                cf("IMAX Enhanced", r"(?i)\bimax[ ._-]?enhanced\b"),
-                cf("Hybrid", r"(?i)\bhybrid\b"),
-            ],
+            custom_formats: default_custom_formats(),
             streaming_services: default_streaming_services(),
         }
     }
@@ -344,7 +382,8 @@ pub enum ConfigError {
 
 impl AppConfig {
     pub fn from_toml(text: &str) -> Result<Self, ConfigError> {
-        let config: AppConfig = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        let mut config: AppConfig = toml::from_str(text).map_err(|e| ConfigError::Parse(e.to_string()))?;
+        config.naming.upgrade_old_defaults();
         config.validate()?;
         Ok(config)
     }
@@ -504,5 +543,26 @@ mod tests {
         assert!(all.contains("movie format: unclosed"), "{all}");
         assert!(all.contains("streaming service `XYZ`:"), "{all}");
         assert!(all.contains("streaming service tags must not be empty"), "{all}");
+    }
+
+    #[test]
+    fn untouched_old_naming_defaults_are_upgraded_on_load() {
+        let mut old = AppConfig::default();
+        old.naming.movie_format = PREVIOUS_MOVIE_FORMATS[0].into();
+        old.naming.episode_format = PREVIOUS_EPISODE_FORMATS[0].into();
+        old.naming.custom_formats = PREVIOUS_CUSTOM_FORMATS[0]
+            .iter()
+            .map(|(name, pattern)| CustomFormat { name: (*name).into(), pattern: (*pattern).into() })
+            .collect();
+        let loaded = AppConfig::from_toml(&old.to_toml().unwrap()).unwrap();
+        assert_eq!(loaded.naming, NamingConfig::default());
+
+        // Customized settings are kept as they are.
+        let mut custom = AppConfig::default();
+        custom.naming.movie_format = "{Movie Title}".into();
+        custom.naming.custom_formats.truncate(1);
+        let loaded = AppConfig::from_toml(&custom.to_toml().unwrap()).unwrap();
+        assert_eq!(loaded.naming.movie_format, "{Movie Title}");
+        assert_eq!(loaded.naming.custom_formats.len(), 1);
     }
 }

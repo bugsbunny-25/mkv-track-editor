@@ -80,6 +80,8 @@ export component TextField {
             x: min(0px, max(parent.width - self.width - self.text-cursor-width, self.computed-x));
             width: max(parent.width - self.text-cursor-width, self.preferred-width);
             height: parent.height;
+            // The field itself exposes the text to screen readers.
+            accessible-role: none;
             single-line: true;
             vertical-alignment: center;
             font-size: Theme.font-body;
@@ -149,6 +151,8 @@ export component TextArea {
                     ? max(scroll.visible-width - 2 * self.x, self.preferred-width)
                     : scroll.visible-width - 2 * self.x;
                 height: max(scroll.visible-height - 2 * self.y, self.preferred-height);
+                // The field itself exposes the text to screen readers.
+                accessible-role: none;
                 single-line: false;
                 wrap: root.wrap;
                 font-size: Theme.font-body;

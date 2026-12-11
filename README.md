@@ -41,8 +41,20 @@ fallback, HDR10+, HLG, Atmos, DTS:X, channel layouts, subtitle event counts).
   as usual. The video comes from the file of the default audio track the
   profile picks; choose another file under **Video from** (or keep a video
   track by hand) to override that. Chapters and the title come from the
-  video's file. Optionally **delete the source files** once the muxed file
-  is saved; files none of whose tracks are kept are left alone.
+  video's file. The source files are deleted once the muxed file is saved
+  (see **Delete the original** below); files none of whose tracks are kept
+  are left alone.
+- **Delete the original** — on by default: once the new file is saved,
+  the file it was made from (for a mux, its source files) is deleted, so
+  the library keeps only the edited copy. Turn it off per tab in the save
+  bar. It never applies when saving over the original (an in-place edit),
+  only after a successful save, and not while another tab is still saving
+  the same file. A tab whose original was deleted can't be saved again;
+  open the new file to keep editing.
+- **Notices** — warnings about a file (a missing language, image
+  attachments to be removed, …) can be dismissed one by one or all at
+  once; several collapse to one with a "Show all" button, and all image
+  attachments share a single notice.
 - **Library (web)** — browse the mounted libraries, open a file in a tab,
   tick files to mux them, or delete files (after a confirmation).
 - **Media Info** — MediaInfo's full report by section, with a filter that
@@ -97,12 +109,12 @@ films the English Forced track is also made default.
 Defaults (both editable in Settings):
 
 ```
-Movie:   {Movie CleanTitle} {(Release Year)} [tmdbid-{TmdbId}] - {Edition Tags }{[Custom Formats]}{[Quality Full]}{[MediaInfo 3D]}{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[Mediainfo VideoCodec]}{-Release Group}
-Episode: {Series TitleYear} - S{season:00}E{episode:00} - {Episode CleanTitle} [{Custom Formats }{Quality Full}]{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[MediaInfo VideoCodec]}{-Release Group}
+Movie:   {Movie CleanTitle} {(Release Year)} [tmdbid-{TmdbId}] - {Edition Tags }{[Custom Formats]}{[Quality Full]}{[MediaInfo 3D]}{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[Mediainfo VideoCodec]}[{MediaInfo VideoBitDepth}bit]{-Release Group}
+Episode: {Series TitleYear} - S{season:00}E{episode:00} - {Episode CleanTitle} [{Custom Formats }{Quality Full}]{[MediaInfo VideoDynamicRangeType]}{[Mediainfo AudioCodec}{ Mediainfo AudioChannels]}{[MediaInfo VideoCodec]}[{MediaInfo VideoBitDepth}bit]{-Release Group}
 ```
 
-→ `Vikram (2022) [tmdbid-689109] - [Remux-2160p][DV HDR10][TrueHD Atmos 7.1][x265]-GROUP.mkv`
-→ `The Office US - S03E10 - The Convict [WEBDL-720p][EAC3 5.1][x264]-NTb.mkv`
+→ `Vikram (2022) [tmdbid-689109] - [Remux-2160p][DV HDR10][TrueHD Atmos 7.1][x265][10bit]-GROUP.mkv`
+→ `The Office US - S03E10 - The Convict [WEBDL-720p][EAC3 5.1][x264][8bit]-NTb.mkv`
 
 Grammar follows Radarr's: `{prefix Token suffix}` only emits the prefix/suffix
 when the token has a value; `.`/`_`/`-` between token words replace spaces in
@@ -115,8 +127,15 @@ setting and other illegal characters Radarr-style.
 `{MediaInfo ...}` tokens use Radarr's exact vocabulary (`DV HDR10`,
 `HDR10Plus`, `EAC3 Atmos`, `DTS-HD MA`, `x265`/`h265`, …) and reflect the
 tracks you **keep** (the first kept audio track is the "primary" one), so
-names stay parseable by Radarr/Sonarr. Custom formats are `Name = regex` rules
-matched against the source file name.
+names stay parseable by Radarr/Sonarr. The bit depth is written as
+`[10bit]`/`[8bit]` (dropped when unknown), so bit-depth custom formats score
+the renamed file. Custom formats are `Name = regex` rules matched against the
+source file name; they carry over what the tracks can't tell, and the
+defaults are `IMAX Enhanced`, `Hybrid`, `DS4K` (also "4K Downscaled"),
+`Upscaled`, `Regraded` and `HFR`:
+`Movie.2023.1080p.AMZN.WEB-DL.DS4K…` → `Movie (2023) - [DS4K AMZN][WEBDL-1080p]…[h265][8bit]`.
+A saved config whose formats or custom formats are still an older version's
+defaults is moved to the current defaults when loaded; edited ones are kept.
 
 **Streaming services** (Settings → File naming) are `TAG = regex` rules, one
 per line, matched case-insensitively against the source file name as Radarr
@@ -195,7 +214,14 @@ with side-by-side panels. Below `lg` it becomes one scrolling page with
 stacked panels, and headers, toolbars and forms restack below `md` / `sm`.
 Tab strips, fact badges and library roots scroll sideways instead of
 widening the window, so nothing overflows horizontally down to the 320px
-minimum width.
+minimum width. Every screen (document, library, settings, empty state)
+scrolls vertically when it doesn't fit, at any height: on a short desktop
+window or a phone in landscape the panels keep a usable minimum height and
+the page scrolls instead of squeezing them. In the browser the canvas
+fills the *visible* viewport (`100dvh`, inside the safe-area insets), and
+touch drags go to the UI's own scroll views (`touch-action: none`), so
+lists scroll by touch and the save bar is never hidden behind the address
+bar.
 
 **Accessible (WCAG 2.1 AA).** Text colours meet 4.5:1 and control outlines
 meet 3:1 in both schemes. Every button, tab, toggle, list row and option

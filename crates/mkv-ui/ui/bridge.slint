@@ -128,6 +128,8 @@ export global Bridge {
     in property <[string]> language-labels;
     in-out property <int> language-index;
     in property <[string]> warnings;
+    // Hides warning `i` of `warnings`; -1 hides them all.
+    callback dismiss-warning(int);
     callback profile-selected(int);
     callback language-selected(int);
     callback apply-profile();
@@ -141,9 +143,7 @@ export global Bridge {
     // "Auto: …" followed by the sources.
     in property <[string]> mux-video-options;
     in-out property <int> mux-video-index;
-    in property <bool> mux-delete-sources;
     callback mux-video-selected(int);
-    callback mux-delete-toggled(bool);
 
     // --- tracks -------------------------------------------------------
     in property <[TrackRowData]> tracks;
@@ -194,6 +194,11 @@ export global Bridge {
     in property <string> status-message;
     in property <int> doc-count;
     in property <bool> any-busy;
+    // Delete the original file(s) once the output is saved (on by default;
+    // skipped for an in-place edit). `sources-deleted` once that happened.
+    in property <bool> delete-sources: true;
+    in property <bool> sources-deleted;
+    callback delete-sources-toggled(bool);
     callback output-edited(string);
     callback output-reset();
     callback save();
