@@ -2,105 +2,82 @@
 
 Rust workspace: a Slint UI (`crates/mkv-ui`) shared by a desktop app
 (`mkv-desktop`) and a wasm web app (`mkv-web`, served by `mkv-server`).
-See README.md for layout and usage. These notes cover build cost, which is
-easy to get wrong here.
+See README.md for layout, the UI design system and usage. These notes cover
+what is easy to get wrong here, mostly build cost.
 
-## Why builds are heavy
+## Checking your work
+
+- Test the crates you changed, once: `cargo test -p <crate>`. Pull request CI
+  runs `cargo test --workspace` and the web and desktop builds, so run those
+  locally only when a change spans several crates, and then once, at the end.
+- Don't benchmark, compare old and new, or re-run passing tests unless asked.
+- Do what was asked. List other work worth doing at the end and leave it alone.
+- Check as much as you need to for hard-to-reproduce bugs and for risky
+  changes: anything that deletes or overwrites the user's media files, the
+  Dockerfile, and the release workflow. No pull request CI covers the last two.
+
+## Builds
 
 - `slint-build` compiles `crates/mkv-ui/ui/**/*.slint` into one generated
-  Rust file (~10 MB). rustc needs ~2 GB of RAM for `mkv-ui` alone; it is
-  the slowest crate in every build.
-- Slint inlines a component at every use site in some cases, which
-  multiplies the generated code (it once reached 23 MB and 4.2 GB of rustc
-  RAM). Known triggers: `opacity` on a component's root, and layout
-  properties such as `padding` set where a layout component is used. Keep
-  those on an inner wrapper element instead. After UI changes, check the
-  size of `target/*/build/mkv-ui-*/out/app_window.rs` did not jump.
+  Rust file (~10 MB). rustc needs ~2 GB of RAM for `mkv-ui` alone; it is the
+  slowest crate in every build.
+- Build only what you need: `cargo check -p <crate>`, `cargo build -p
+  mkv-desktop`. Avoid full-workspace release builds. Web build without
+  Docker: `cd crates/mkv-web && wasm-pack build --release --target web`.
+- Slint can inline a component at every use site, which multiplies the
+  generated code (it once reached 23 MB and 4.2 GB of rustc RAM). Known
+  triggers: `opacity` on a component's root, and layout properties such as
+  `padding` set where a layout component is used. Put those on an inner
+  wrapper element. After UI changes, check that
+  `target/*/build/mkv-ui-*/out/app_window.rs` did not jump in size.
+- Slint features are trimmed per crate on purpose (see each `Cargo.toml`);
+  don't turn Slint's default features back on.
+- `target/` reaching 40–60 GB is expected: each Slint feature set and command
+  keeps its own `mkv-ui`. `cargo clean` fixes it; only run it when the user
+  agrees.
 
 ## Local container builds (Apple `container` CLI, no Docker on this Mac)
 
-- Never run `container build` without `-c`/`-m`. The builder VM defaults to
-  2 CPUs / 2 GB, less than rustc needs: it swaps nonstop (fans, heat,
-  terabytes of disk I/O) until rustc is killed. Use:
+- Always pass `-c`/`-m`; the default 2 GB builder swaps until rustc is killed:
   `container build -c 8 -m 8g -f docker/Dockerfile -t mkv-track-editor .`
-- `-c`/`-m` only size a builder that the build starts itself, and a build
-  without them recreates the builder at 2 GB. If `container builder status`
-  shows another size, run `container builder stop; container builder delete`
-  first.
-- Build only the host's architecture (arm64). Never pass `--arch amd64` or
-  `--platform linux/amd64` locally: the builder has no Rosetta, so the whole
-  compile runs under QEMU emulation. CI builds amd64 natively on x86_64
-  runners and arm64 on arm64 runners.
-- Stop the builder when done (`container builder stop`); it holds its RAM
-  while running. Don't delete images or containers you did not create
-  unless asked.
+- `-c`/`-m` only size a builder that the build starts itself. If `container
+  builder status` shows another size, run `container builder stop; container
+  builder delete` first.
+- Build only arm64. Never pass `--arch amd64` or `--platform linux/amd64`:
+  the builder has no Rosetta, so everything compiles under QEMU.
+- Run `container builder stop` when done; it holds its RAM while running.
+  Don't delete images or containers you did not create unless asked.
 
 ## Dockerfile (`docker/Dockerfile`)
 
-- Keep the wasm stage on `--platform=$BUILDPLATFORM`; the wasm bundle is
-  architecture-independent and must never build under emulation.
-- Don't `cargo install` tools (wasm-pack, wasm-bindgen-cli) in the image:
-  that recompiles hundreds of crates on every cold cache. The wasm-bindgen
-  CLI is the prebuilt musl release matching the version in `Cargo.lock`
-  (checksum-verified); keep it in sync with the lockfile, not pinned.
-- Keep `target/` in `.dockerignore`; the local one is tens of GB. Also keep
-  out anything no stage reads (docs, `docker/`, editor files): `COPY . .`
-  copies the whole context, so a README edit otherwise invalidates the
-  cached compile layers and costs a full rebuild in CI.
-- In CI the image doesn't compile the wasm UI: the Web build job's
-  wasm-pack bundle replaces the `wasm-dist` stage (`build-contexts:
-  wasm-dist=...`). Keep that stage's layout (`/index.html`, `/pkg/`) and
-  the Web build job's "Collect wasm bundle" step in step, and keep the
-  Dockerfile's own wasm stage working for local builds. Apple's `container
-  build` has no `--build-context`, so locally it always builds that stage.
-- Never share a cargo registry cache mount (`/usr/local/cargo/registry`)
-  between stages that build in parallel: cargo's package lock is outside
-  the mount, so both unpack the same crate at once and one fails with
-  "failed to unpack package ... File exists". Give each stage (and each
-  platform) its own `id=`.
-- Pull request CI does not build the image; only `main` does (releases
-  retag `main`'s image). Build it locally (see above) before merging Dockerfile changes.
+Pull request CI does not build the image, so build it locally before merging
+Dockerfile changes. Its comments, and those in `.dockerignore`, give the
+reasons for these rules:
 
-## Cargo builds and `target/`
-
-- Build only what you need: `cargo check -p <crate>`, `cargo build -p
-  mkv-desktop`, `cargo test -p <crate>`. Avoid repeated full-workspace
-  release builds.
-- Each distinct Slint version/feature set/command (`-p mkv-desktop`,
-  `test --workspace`, wasm, release) keeps its own copy of `mkv-ui` in
-  `target/`, and Cargo never removes old ones; debug info for the generated
-  code is hundreds of MB per copy. `target/` reaching 40–60 GB is expected
-  over time: `cargo clean` fixes it (next debug build ~25 s). Only run it
-  when the user agrees.
-- Slint features are trimmed per crate on purpose (see the comments in each
-  `Cargo.toml`); don't turn Slint's default features back on.
-- The web build without Docker: `cd crates/mkv-web && wasm-pack build
-  --release --target web`.
+- Keep the wasm stage on `--platform=$BUILDPLATFORM`.
+- Don't `cargo install` tools in the image. The wasm-bindgen CLI is the
+  prebuilt release whose version is read from `Cargo.lock`; don't pin it.
+- Give each stage and platform its own cargo registry cache `id=`; never
+  share one between stages that build in parallel.
+- Keep `target/` and anything no stage reads in `.dockerignore`.
+- CI replaces the `wasm-dist` stage with the Web build job's bundle. Keep the
+  stage's layout (`/index.html`, `/pkg/`) in step with that job's "Collect
+  wasm bundle" step, and keep the Dockerfile's own wasm stage working: local
+  builds always use it.
 
 ## Releases and Homebrew
 
-- Releases are cut by running the Release workflow (`release.yml`) by hand
-  with the version: `gh workflow run release.yml -f version=X.Y.Z`. It
-  refuses unless `main`'s latest CI run, including both images, is green,
-  and `X.Y.Z` is the next patch/minor/major after the highest `vX.Y.Z` tag.
-  It bumps `Cargo.toml` on `main` itself (`[skip ci]`) when needed, so don't
-  bump by hand or push `release/*` branches; `ci.yml` no longer runs for
-  them. It builds nothing: it retags `main`'s `:sha-<commit>` image and
-  repackages that run's desktop archives with `package-desktop.sh`, so keep
-  `release.yml`'s platform list in step with `ci.yml`'s desktop matrix.
-  Re-run a failed release's failed jobs rather than starting a new one.
-- A release run creates a GitHub release here (publishing it creates the
-  `vX.Y.Z` tag), then publishes the archives to the tap repo with a
-  **cask** for macOS (`packaging/homebrew/render-cask.sh`, installs the app
-  into /Applications) and a **Linux-only formula** (`render-formula.sh`).
-- The macOS bundle must be signed as a whole (`codesign --sign -` in
-  `packaging/package-desktop.sh`, after the Info.plist and icon are in
-  place). The linker's signature covers only the binary, and macOS then
-  refuses to open the app from Finder. It's ad hoc, not notarized: users
-  click "Open Anyway" once per install. Don't strip the quarantine flag in
-  the cask.
-- The Linux formula patches the binary's interpreter and RPATH at install
-  time with Homebrew's patchelf.rb. patchelf.rb 1.6.2 (on stale Homebrew
-  installs, like the x86_64 runner image) crashes adding an RPATH to the
-  lld-linked x86_64 binary (`Encoding::CompatibilityError`); 1.7.0 fixed
-  it. The install check therefore runs `brew update` first — keep it.
+README "CI/CD" and the header of `release.yml` describe the process.
+
+- Release only when the user asks: `gh workflow run release.yml -f
+  version=X.Y.Z`, the next patch, minor or major after the highest tag, with
+  `main`'s CI green. The workflow bumps `Cargo.toml` itself; don't bump by hand.
+- If a release fails, re-run its failed jobs rather than starting a new one.
+- Keep `release.yml`'s platform list in step with `ci.yml`'s desktop matrix.
+- macOS ships as a cask (`render-cask.sh`), Linux as a formula
+  (`render-formula.sh`).
+- `package-desktop.sh` must sign the whole macOS bundle, after everything in
+  it is in place. It's ad hoc, not notarized: users click "Open Anyway" once
+  per install. Don't strip the quarantine flag in the cask.
+- Keep `brew update` first in the install check: older Homebrew's patchelf.rb
+  (1.6.2) crashes on the x86_64 Linux binary.
