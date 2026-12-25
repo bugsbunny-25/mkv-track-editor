@@ -32,6 +32,8 @@ export struct DocTabData {
     progress: int,
     failed: bool,
     done: bool,
+    // False while it's being saved.
+    closable: bool,
 }
 
 export struct TrackRowData {
@@ -66,9 +68,18 @@ export struct InfoRowData {
 export struct DirRow {
     name: string,
     path: string,
+    // Opens like a folder: a folder or an archive.
     is-dir: bool,
+    is-archive: bool,
+    deletable: bool,
     // Ticked for muxing or deleting.
     selected: bool,
+}
+
+// A library, or on desktop an archive being browsed.
+export struct RootRow {
+    id: string,
+    label: string,
 }
 
 export global Bridge {
@@ -82,6 +93,11 @@ export global Bridge {
     in property <bool> show-browser;
     in property <string> error-message;
     in property <bool> loading;
+    // "Analyzing…" or "Extracting… 42%".
+    in property <string> loading-text;
+    // Files are being extracted from archives, which can be cancelled.
+    in property <bool> extracting;
+    callback cancel-extraction();
     callback select-tab(int);
     callback close-tab(int);
     callback open-requested();
@@ -95,19 +111,22 @@ export global Bridge {
     // Openable files in the current drag.
     in property <int> drop-count;
 
-    // --- volume browser (web) ---------------------------------------------
+    // --- volume browser (web: libraries; desktop: archives) ---------------------------------------------
     in property <[DirRow]> browse-entries;
     in property <string> browse-path;
     in property <string> browse-root;
-    in property <[string]> volume-roots;
+    in property <[RootRow]> volume-roots;
     callback browse-root-selected(string);
     callback browse-entry-activated(string, bool);
     callback browse-up();
     callback browse-close();
+    // Lists the folder again.
+    callback browse-refresh();
     // Ticked files, across folders.
     in property <int> browse-selected-count;
     callback browse-select(string, bool);
     callback browse-clear-selection();
+    callback browse-open-selected();
     callback browse-mux-selected();
     // Asks for confirmation (`delete-prompt`) before deleting.
     callback browse-delete(string);
@@ -121,6 +140,8 @@ export global Bridge {
     in property <string> doc-title;
     in property <string> doc-subtitle;
     in property <[BadgeData]> doc-badges;
+    // Reads the file(s) from disk again.
+    callback refresh-file();
     // Rows that differ from the file on disk (edited, dropped or moved).
     in property <int> change-count;
     in property <[string]> profile-names;
@@ -198,6 +219,8 @@ export global Bridge {
     // skipped for an in-place edit). `sources-deleted` once that happened.
     in property <bool> delete-sources: true;
     in property <bool> sources-deleted;
+    // The original(s) are inside archives, which are never touched.
+    in property <bool> sources-archived;
     callback delete-sources-toggled(bool);
     callback output-edited(string);
     callback output-reset();

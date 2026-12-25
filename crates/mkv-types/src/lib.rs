@@ -2,12 +2,14 @@
 //! the wasm UI build. Nothing in this crate shells out to a process or touches
 //! the filesystem — that stays in `mkv-core` (native) and `mkv-volume` (native).
 
+mod archive;
 mod job;
 mod media;
 mod plan;
 mod track;
 mod volume;
 
+pub use archive::{archive_member_path, is_archive_name, split_archive_path};
 pub use job::{JobId, JobOutcome, JobPhase, JobProgress};
 pub use media::{FileAnalysis, InfoRow, InfoSection, MediaAnalysis, MediaGeneral, MediaTrack};
 pub use plan::{MuxInput, MuxPlan, MuxTrack, RemuxPlan, TrackEdit};

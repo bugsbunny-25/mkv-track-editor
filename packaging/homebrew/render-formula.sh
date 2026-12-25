@@ -30,7 +30,7 @@ class MkvTrackEditor < Formula
   # xdg-desktop-portal through it) and the windowing/GL stack: X11/XCB,
   # xkbcommon, Wayland and EGL/GL (Mesa). mkvtoolnix and media-info: the app
   # shells out to mkvmerge/mkvpropedit and mediainfo for every analysis and
-  # edit. On macOS the cask installs the app instead:
+  # edit; sevenzip: for MKV files inside archives. On macOS the cask installs the app instead:
   #   brew install --cask mkv-track-editor
   depends_on "dbus"
   depends_on "fontconfig"
@@ -44,6 +44,7 @@ class MkvTrackEditor < Formula
   depends_on "media-info"
   depends_on "mesa"
   depends_on "mkvtoolnix"
+  depends_on "sevenzip"
   depends_on "wayland"
 
   on_linux do

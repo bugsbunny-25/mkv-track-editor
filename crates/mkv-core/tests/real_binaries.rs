@@ -3,6 +3,7 @@
 //! and are skipped (not failed) when either tool isn't on `PATH`, since
 //! `ffmpeg` is a test-fixture convenience, not a project dependency.
 
+use mkv_core::archive::{sevenzip_from_env, Archives};
 use mkv_core::{analyze, execute_mux, execute_plan, probe, ExecutionStrategy, TokioProcessRunner, ToolPaths};
 use mkv_types::{JobProgress, MuxInput, MuxPlan, MuxTrack, RemuxPlan, TrackEdit, TrackFlags, TrackType};
 use std::path::{Path, PathBuf};
@@ -408,4 +409,88 @@ async fn muxes_tracks_from_two_files_through_real_mkvmerge() {
         ]
     );
     assert!(a.exists() && b.exists(), "sources are untouched");
+}
+
+fn no_progress() -> mkv_core::ProgressSink {
+    Box::new(|_| {})
+}
+
+/// Entries of `dir`, or none if it doesn't exist.
+fn file_count(dir: &Path) -> usize {
+    std::fs::read_dir(dir).map(|d| d.count()).unwrap_or_default()
+}
+
+#[tokio::test]
+async fn opens_mkvs_inside_archives() {
+    let sevenzip = sevenzip_from_env();
+    let tmp = tempfile::tempdir().unwrap();
+    let extract_dir = tmp.path().join("extracted");
+    let archives = Archives::new(sevenzip.clone(), extract_dir.clone());
+    if !archives.is_available().await {
+        eprintln!("skipping: 7-Zip not available");
+        return;
+    }
+
+    // Names 7-Zip would treat as switches, list files or wildcards.
+    let content = tmp.path().join("content");
+    let members = ["-b.mkv", "@c.mkv", "Season 1/ep [1] * é.mkv", "a.mkv"];
+    std::fs::create_dir_all(content.join("Season 1")).unwrap();
+    for (i, member) in members.iter().enumerate() {
+        std::fs::write(content.join(member), vec![i as u8; 300_000 + i]).unwrap();
+    }
+    std::fs::write(content.join("readme.txt"), b"hi").unwrap();
+    let pack = |name: &str, args: &[&str]| {
+        let status = std::process::Command::new(&sevenzip)
+            .arg("a")
+            .args(args)
+            .args(["--", &format!("../{name}"), "."])
+            .current_dir(&content)
+            .stdout(Stdio::null())
+            .status()
+            .unwrap();
+        assert!(status.success(), "could not create {name}");
+        tmp.path().join(name)
+    };
+
+    let volumes = pack("d.7z", &["-mx0", "-v500k"]);
+    assert!(!volumes.exists(), "split into volumes");
+    for archive in [pack("a.zip", &[]), pack("b.7z", &[]), pack("c.tar", &[]), tmp.path().join("d.7z.001")] {
+        assert_eq!(archives.list_mkvs(&archive).await.unwrap(), members, "{}", archive.display());
+        for (i, member) in members.iter().enumerate() {
+            let source = archives.open(&archive, Some(member), no_progress()).await.unwrap();
+            assert!(source.path().ends_with(member.rsplit('/').next().unwrap()));
+            assert_eq!(std::fs::read(source.path()).unwrap(), vec![i as u8; 300_000 + i]);
+        }
+    }
+
+    // Reused while open; after a release it lives as long as its users.
+    let archive = tmp.path().join("a.zip");
+    let first = archives.open(&archive, Some("a.mkv"), no_progress()).await.unwrap();
+    let again = archives.open(&archive, Some("a.mkv"), no_progress()).await.unwrap();
+    assert_eq!(first.path(), again.path());
+    archives.release(&archive, "a.mkv");
+    drop(first);
+    assert!(again.path().exists());
+    let path = again.path().to_path_buf();
+    drop(again);
+    assert!(!path.exists());
+
+    // Neither a name the archive lacks nor a failure leaves a file behind.
+    archives.release_idle(std::time::Duration::ZERO);
+    let session = std::fs::read_dir(&extract_dir).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(file_count(&session), 1, "only the lock file");
+    assert!(archives.open(&archive, Some("../a.mkv"), no_progress()).await.is_err());
+    std::fs::remove_file(tmp.path().join("d.7z.002")).unwrap();
+    assert!(archives.open(&tmp.path().join("d.7z.001"), Some("a.mkv"), no_progress()).await.is_err());
+    assert_eq!(file_count(&session), 1);
+
+    let secret = pack("secret.zip", &["-psecret"]);
+    let err = archives.open(&secret, Some("a.mkv"), no_progress()).await.unwrap_err();
+    assert!(err.to_string().contains("password"), "{err}");
+    let hidden = pack("hidden.7z", &["-psecret", "-mhe=on"]);
+    let err = archives.list_mkvs(&hidden).await.unwrap_err();
+    assert!(err.to_string().contains("password"), "{err}");
+
+    archives.clear();
+    assert!(!session.exists());
 }

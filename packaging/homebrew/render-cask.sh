@@ -26,10 +26,11 @@ cask "mkv-track-editor" do
   homepage "https://github.com/${TAP_REPO}"
 
   # The app shells out to mkvmerge/mkvpropedit and mediainfo for every
-  # analysis and edit.
+  # analysis and edit, and to 7-Zip for MKV files inside archives.
   depends_on arch: :arm64
   depends_on formula: "media-info"
   depends_on formula: "mkvtoolnix"
+  depends_on formula: "sevenzip"
   depends_on :macos
 
   app "mkv-track-editor-#{version}-macos-arm64/MKV Track Editor.app"

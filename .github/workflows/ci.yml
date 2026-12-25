@@ -62,12 +62,12 @@ jobs:
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v7
-      # mkvtoolnix, mediainfo and ffmpeg let mkv-core's real-binary
+      # mkvtoolnix, mediainfo, ffmpeg and 7zip let mkv-core's real-binary
       # integration tests run instead of skipping.
       - run: |
           sudo apt-get update
           # shellcheck disable=SC2086 # LINUX_BUILD_DEPS is a package list
-          sudo apt-get install -y --no-install-recommends $LINUX_BUILD_DEPS mkvtoolnix mediainfo ffmpeg
+          sudo apt-get install -y --no-install-recommends $LINUX_BUILD_DEPS mkvtoolnix mediainfo ffmpeg 7zip
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
       - run: cargo test --workspace --locked

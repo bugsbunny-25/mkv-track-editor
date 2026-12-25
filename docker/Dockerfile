@@ -83,11 +83,31 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry,id=cargo-registry-server
     && cp target/release/mkv-server /mkv-server
 
 #####################################################################
-# Stage 3: slim runtime image.
+# Stage 3: 7-Zip, for MKV files inside archives. The official static
+# binary, because Alpine's 7zip package is built without RAR support. To
+# update, change the version and both checksums (shown on the GitHub
+# release's asset list).
+#####################################################################
+FROM alpine:${ALPINE_VERSION} AS sevenzip
+ARG TARGETARCH
+ARG SEVENZIP_VERSION=26.06
+
+RUN case "$TARGETARCH" in \
+        amd64) arch=x64; sha256=2b539cf067b2ad48e1baa5093dbaa8818b73542d1222a0ffde9dc5f2922ea62e ;; \
+        arm64) arch=arm64; sha256=edcc408aacce77da5223728f2eceb5e9f6dc713b8a9df934ad21e2a7f7560627 ;; \
+        *) echo "no 7-Zip binary for $TARGETARCH" >&2; exit 1 ;; \
+    esac \
+    && wget -qO /tmp/7z.tar.xz "https://github.com/ip7z/7zip/releases/download/$SEVENZIP_VERSION/7z$(echo "$SEVENZIP_VERSION" | tr -d .)-linux-$arch.tar.xz" \
+    && echo "$sha256  /tmp/7z.tar.xz" | sha256sum -c - \
+    && mkdir /7z && tar -xJf /tmp/7z.tar.xz -C /7z 7zzs License.txt
+
+#####################################################################
+# Stage 4: slim runtime image.
 #  - mkvtoolnix: mkvmerge / mkvpropedit, which do every remux/edit —
 #    nothing in this container re-encodes or writes Matroska itself.
 #  - mediainfo: HDR / Dolby Vision / Atmos / DTS:X analysis and the
 #    media-info viewer.
+#  - 7zz: lists and extracts MKV files inside archives.
 #####################################################################
 FROM alpine:${ALPINE_VERSION}
 
@@ -98,6 +118,8 @@ WORKDIR /app
 
 COPY --from=server-builder /mkv-server /app/mkv-server
 COPY --from=wasm-dist / /app/static/
+COPY --from=sevenzip /7z/7zzs /usr/local/bin/7zz
+COPY --from=sevenzip /7z/License.txt /usr/local/share/licenses/7zip/License.txt
 
 RUN mkdir -p /data/library /data/output /config && chown -R mkv:mkv /app /data /config
 

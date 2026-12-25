@@ -5,16 +5,22 @@ mod jobs;
 use axum::routing::{delete, get, post};
 use axum::Router;
 use jobs::JobRegistry;
-use mkv_core::{config_store, TokioProcessRunner, ToolPaths};
+use mkv_core::{archive, config_store, Archives, TokioProcessRunner, ToolPaths};
 use mkv_volume::VolumeManager;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 use tower_http::services::ServeDir;
+
+/// Extracted files unused for this long are deleted, for clients that went
+/// away without releasing them. They're extracted again if needed.
+const EXTRACTED_IDLE: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Clone)]
 pub struct AppState {
     volumes: Arc<VolumeManager>,
     runner: Arc<TokioProcessRunner>,
+    archives: Arc<Archives>,
     jobs: Arc<JobRegistry>,
     config_path: Arc<PathBuf>,
 }
@@ -62,8 +68,26 @@ async fn main() {
     }
     tracing::info!(config = %config_path.display(), "using settings file");
 
+    let extract_dir = std::env::var_os("MKV_EXTRACT_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("mkv-track-editor"));
+    let archives = Arc::new(Archives::new(archive::sevenzip_from_env(), extract_dir));
+    if !archives.is_available().await {
+        tracing::warn!("7-Zip (7zz) not found: MKV files inside archives can't be opened");
+    }
+    tokio::spawn({
+        let archives = archives.clone();
+        async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(10 * 60)).await;
+                archives.release_idle(EXTRACTED_IDLE);
+            }
+        }
+    });
+
     let state = AppState {
         volumes,
+        archives,
         runner: Arc::new(TokioProcessRunner::new(tools)),
         jobs: JobRegistry::new(),
         config_path: Arc::new(config_path),
@@ -76,6 +100,8 @@ async fn main() {
         .route("/api/browse/{root_id}", get(handlers::browse))
         .route("/api/files/{root_id}", delete(handlers::delete_file))
         .route("/api/analyze", post(handlers::analyze))
+        .route("/api/extract", post(handlers::extract))
+        .route("/api/extracted/{root_id}", delete(handlers::release_extracted))
         .route("/api/config", get(handlers::get_config).put(handlers::put_config))
         .route("/api/jobs", post(handlers::submit_job))
         .route("/api/mux", post(handlers::submit_mux))

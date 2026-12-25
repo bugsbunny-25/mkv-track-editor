@@ -1,5 +1,5 @@
 // Root window. Layout: app bar on top, then exactly one of settings, the
-// library browser (web), the empty state or the active document.
+// library browser, the empty state or the active document.
 //
 // Design system: `theme/` holds the tokens (colours, spacing, type, motion)
 // and icons, `components/` the reusable controls built on them, `views/`
@@ -13,14 +13,14 @@ import "fonts/PlusJakartaSans.ttf";
 
 import { ScrollView } from "std-widgets.slint";
 import { Theme, Tone, Viewport, Icons, Banner, EmptyState, DotGrid } from "components/index.slint";
-import { Bridge, DocTabData, TrackRowData, InfoRowData, DirRow, BadgeData, TrackKind, DropState } from "bridge.slint";
+import { Bridge, DocTabData, TrackRowData, InfoRowData, DirRow, RootRow, BadgeData, TrackKind, DropState } from "bridge.slint";
 import { AppBar } from "views/app_bar.slint";
 import { DocumentView } from "views/document_view.slint";
 import { SettingsView } from "views/settings_view.slint";
 import { VolumeBrowser } from "views/volume_browser.slint";
 import { DropOverlay } from "views/drop_overlay.slint";
 
-export { Bridge, DocTabData, TrackRowData, InfoRowData, DirRow, BadgeData, TrackKind, DropState, Tone }
+export { Bridge, DocTabData, TrackRowData, InfoRowData, DirRow, RootRow, BadgeData, TrackKind, DropState, Tone }
 
 export component AppWindow inherits Window {
     title: "MKV Track Editor";
@@ -71,7 +71,7 @@ export component AppWindow inherits Window {
                 height: max(empty-page.visible-height, self.min-height);
                 icon: Icons.movie;
                 title: "Open an MKV file to get started";
-                message: (Bridge.native-dialogs ? "Drop MKV files here or open them. " : "")
+                message: (Bridge.native-dialogs ? "Drop MKV files, or archives with MKV files inside, here or open them. " : "")
                     + "Each file opens in its own tab with your default profile applied. Nothing is re-encoded.";
                 action-text: "Open files";
                 action-icon: Icons.plus;

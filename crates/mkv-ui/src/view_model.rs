@@ -7,12 +7,12 @@
 //! desktop dialogs invoke their callback synchronously, and that callback
 //! locks the state again.
 
-use crate::backend::{Backend, ProgressCallback, SourceRef, UiCallback};
+use crate::backend::{Backend, ProgressCallback, SourceRef, UiCallback, UiError};
 use crate::document::{Document, FactKind, Flag, JobState};
 use crate::settings::{self, NamingForm, ProfileForm, COLON_OPTIONS};
 use crate::file_types::{self, FileKind};
 use crate::mux::Mux;
-use crate::{AppWindow, BadgeData, Bridge, DirRow, DocTabData, DropState, InfoRowData, Tone, TrackKind, TrackRowData};
+use crate::{AppWindow, BadgeData, Bridge, DirRow, DocTabData, DropState, InfoRowData, RootRow, Tone, TrackKind, TrackRowData};
 use mkv_profiles::labels::{audio_attrs, video_attrs};
 use mkv_profiles::{lang, AppConfig, MediaKind, QualitySource, Revision};
 use mkv_types::{AttachmentInfo, FileAnalysis, JobId, JobOutcome, JobProgress, MuxTrack, TrackEdit, TrackType};
@@ -43,6 +43,8 @@ struct State {
     browse_path: String,
     /// Library files ticked in the browser (web), across folders.
     browse_selected: Vec<SourceRef>,
+    /// Files being extracted from archives, to be analyzed next.
+    extractions: Vec<Extraction>,
     /// Files waiting for the user to confirm their deletion.
     pending_delete: Vec<SourceRef>,
     /// Codes behind the language ComboBox as last shown ("" = not set).
@@ -57,14 +59,23 @@ struct State {
     drag: DragState,
 }
 
+struct Extraction {
+    id: u64,
+    percent: u8,
+    /// Unknown until the backend has accepted the job.
+    job: Option<JobId>,
+    cancelled: bool,
+}
+
 /// The OS reports a drag one file at a time (hover events), then delivers
 /// the drop one file at a time too; this accumulates both.
 #[derive(Default)]
 struct DragState {
     openable: usize,
     rejected: usize,
-    /// Dropped files that were turned away, reported together once the
-    /// whole drop has been delivered.
+    /// Dropped files, opened (or reported, when turned away) together once
+    /// the whole drop has been delivered.
+    dropped: Vec<SourceRef>,
     dropped_rejects: Vec<(String, FileKind)>,
     flush_scheduled: bool,
 }
@@ -78,9 +89,22 @@ impl State {
         self.docs.iter().position(|d| d.id == id)
     }
 
-    /// Closes tab `i`, keeping a sensible tab active.
-    fn remove_doc(&mut self, i: usize) {
-        self.docs.remove(i);
+    /// The file at `path` in the library browser. On desktop, which only
+    /// browses archives, that's a full local path.
+    fn browse_source(&self, root_id: &str, path: &str) -> SourceRef {
+        if self.native {
+            SourceRef::LocalPath(path.to_string())
+        } else {
+            SourceRef::ServerPath { root_id: root_id.to_string(), path: path.to_string() }
+        }
+    }
+
+    /// Closes tab `i`, keeping a sensible tab active. Returns the closed
+    /// document's files, for [`release_unused`].
+    #[must_use]
+    fn remove_doc(&mut self, i: usize) -> Vec<SourceRef> {
+        let doc = self.docs.remove(i);
+        self.save_queue.retain(|(id, _)| *id != doc.id);
         self.active = match self.active {
             _ if self.docs.is_empty() => None,
             Some(a) if a > i => Some(a - 1),
@@ -90,6 +114,7 @@ impl State {
         if self.docs.is_empty() && !self.native {
             self.show_browser = true;
         }
+        doc.sources().into_iter().cloned().collect()
     }
 
     /// A file that's being saved (or queued to be) by a tab other than `except`.
@@ -127,6 +152,26 @@ impl Ctx {
 
 fn strings(items: impl IntoIterator<Item = String>) -> ModelRc<SharedString> {
     ModelRc::new(VecModel::from(items.into_iter().map(SharedString::from).collect::<Vec<_>>()))
+}
+
+/// Shows `rows`, updating the current model in place where possible. A new
+/// model makes Slint recreate every row's elements, so doing that while the
+/// user interacts with them (the tab strip updates with every progress tick)
+/// loses their hover, focus and any click in progress.
+fn set_rows<T: Clone + PartialEq + 'static>(current: ModelRc<T>, rows: Vec<T>, replace: impl FnOnce(ModelRc<T>)) {
+    let Some(model) = current.as_any().downcast_ref::<VecModel<T>>() else {
+        return replace(ModelRc::new(VecModel::from(rows)));
+    };
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for (i, row) in rows.into_iter().enumerate() {
+        if i == model.row_count() {
+            model.push(row);
+        } else if model.row_data(i).as_ref() != Some(&row) {
+            model.set_row_data(i, row);
+        }
+    }
 }
 
 /// Wires the shared `.slint` UI to `backend` and runs the Slint event loop.
@@ -190,7 +235,7 @@ impl AppHandle {
     }
 
     /// A file was dropped (called once per file). MKV files open in new
-    /// tabs; anything else is reported in one message after the drop.
+    /// tabs, archives show what's inside; anything else is reported.
     pub fn file_dropped(&self, path: String) {
         let kind = file_types::classify(&path);
         let schedule_flush = self
@@ -199,30 +244,31 @@ impl AppHandle {
                 st.drag.openable = 0;
                 st.drag.rejected = 0;
                 sync_drop(b, st);
+                let source = SourceRef::LocalPath(path);
                 if kind.is_supported() {
-                    return false;
+                    st.drag.dropped.push(source);
+                } else {
+                    st.drag.dropped_rejects.push((source.file_name().to_string(), kind));
                 }
-                let name = SourceRef::LocalPath(path.clone()).file_name().to_string();
-                st.drag.dropped_rejects.push((name, kind));
                 !std::mem::replace(&mut st.drag.flush_scheduled, true)
             })
             .unwrap_or(false);
 
-        if kind.is_supported() {
-            open_source(&self.ctx, SourceRef::LocalPath(path));
-        } else if schedule_flush {
+        if schedule_flush {
             // The remaining files of this drop arrive as separate events in
-            // the same event-loop turn; report after all of them.
+            // the same event-loop turn; handle them all together.
             let ctx = self.ctx.clone();
             slint::Timer::single_shot(std::time::Duration::ZERO, move || {
-                ctx.with(|b, st| {
+                let dropped = ctx.with(|b, st| {
                     let rejected = std::mem::take(&mut st.drag.dropped_rejects);
                     st.drag.flush_scheduled = false;
                     if let Some(message) = file_types::rejection_message(&rejected) {
                         st.error = message;
                         sync_nav(b, st);
                     }
+                    std::mem::take(&mut st.drag.dropped)
                 });
+                open_picked(&ctx, dropped.unwrap_or_default(), false);
             });
         }
     }
@@ -252,6 +298,7 @@ fn new_app(backend: Arc<dyn Backend>) -> Result<App, slint::PlatformError> {
         browse_root: String::new(),
         browse_path: String::new(),
         browse_selected: Vec::new(),
+        extractions: Vec::new(),
         pending_delete: Vec::new(),
         language_codes: Vec::new(),
         track_language_codes: Vec::new(),
@@ -318,20 +365,31 @@ fn sync_nav(b: &Bridge, st: &State) {
                 progress,
                 failed: matches!(d.job, JobState::Failed { .. }),
                 done: matches!(d.job, JobState::Done { .. }),
+                closable: !matches!(d.job, JobState::Running { .. }),
             }
         })
         .collect();
-    b.set_tabs(ModelRc::new(VecModel::from(tabs)));
+    set_rows(b.get_tabs(), tabs, |m| b.set_tabs(m));
     b.set_active_tab(st.active.map(|i| i as i32).unwrap_or(-1));
     b.set_show_settings(st.show_settings);
     b.set_show_browser(st.show_browser);
     b.set_loading(st.loading > 0);
+    b.set_extracting(!st.extractions.is_empty());
+    b.set_loading_text(loading_text(&st.extractions).into());
     b.set_error_message(st.error.clone().into());
     b.set_doc_count(st.docs.len() as i32);
     b.set_any_busy(st.docs.iter().any(|d| d.job.is_busy()));
     if let Some(doc) = st.active_doc() {
         sync_header(b, doc);
     }
+}
+
+fn loading_text(extractions: &[Extraction]) -> String {
+    if extractions.is_empty() {
+        return "Analyzing…".into();
+    }
+    let percent = extractions.iter().map(|e| e.percent as usize).sum::<usize>() / extractions.len();
+    format!("Extracting… {percent}%")
 }
 
 fn sync_drop(b: &Bridge, st: &State) {
@@ -358,7 +416,7 @@ fn sync_header(b: &Bridge, doc: &Document) {
         .into_iter()
         .map(|fact| BadgeData { text: fact.text.into(), tone: fact_tone(fact.kind) })
         .collect();
-    b.set_doc_badges(ModelRc::new(VecModel::from(badges)));
+    set_rows(b.get_doc_badges(), badges, |m| b.set_doc_badges(m));
     b.set_change_count(doc.change_count() as i32);
 }
 
@@ -533,20 +591,11 @@ fn track_row(doc: &Document, i: usize, language_options: &[String]) -> TrackRowD
 fn sync_tracks(b: &Bridge, doc: &Document, rebuild: bool) {
     let language_options = doc.track_language_options();
     let rows: Vec<TrackRowData> = (0..doc.rows.len()).map(|i| track_row(doc, i, &language_options)).collect();
-    if !rebuild {
-        let model = b.get_tracks();
-        if let Some(vm) = model.as_any().downcast_ref::<VecModel<TrackRowData>>() {
-            if vm.row_count() == rows.len() {
-                for (i, row) in rows.into_iter().enumerate() {
-                    if vm.row_data(i).as_ref() != Some(&row) {
-                        vm.set_row_data(i, row);
-                    }
-                }
-                return;
-            }
-        }
+    if rebuild {
+        b.set_tracks(ModelRc::new(VecModel::from(rows)));
+    } else {
+        set_rows(b.get_tracks(), rows, |m| b.set_tracks(m));
     }
-    b.set_tracks(ModelRc::new(VecModel::from(rows)));
 }
 
 fn sync_info(b: &Bridge, doc: &Document) {
@@ -654,6 +703,7 @@ fn sync_job(b: &Bridge, doc: &Document) {
     b.set_progress(progress);
     b.set_status_message(status.into());
     b.set_delete_sources(doc.delete_sources);
+    b.set_sources_archived(doc.sources_archived());
     b.set_sources_deleted(doc.sources_deleted);
 }
 
@@ -705,76 +755,292 @@ fn open_source(ctx: &Ctx, source: SourceRef) {
             sync_all(b, st);
             return true;
         }
-        st.loading += 1;
-        sync_nav(b, st);
         false
     });
     if already_open != Some(false) {
         return;
     }
 
-    let ctx2 = ctx.clone();
-    let source2 = source.clone();
-    ctx.backend.analyze(source, Box::new(move |result| {
-        ctx2.with(|b, st| {
-            st.loading = st.loading.saturating_sub(1);
-            match result {
-                Ok(analysis) => {
-                    let id = st.next_id;
-                    st.next_id += 1;
-                    let doc = Document::open(id, source2, analysis, &st.config);
-                    st.docs.push(doc);
-                    st.active = Some(st.docs.len() - 1);
-                    st.show_browser = false;
-                    st.show_settings = false;
-                }
-                Err(e) => st.error = format!("Could not open {}: {}", source2.file_name(), e.message),
-            }
-            sync_all(b, st);
+    analyze_all(ctx, vec![source.clone()], Box::new(move |ctx, result| {
+        add_doc(ctx, vec![source.clone()], result, |id, mut analyses, config| {
+            Document::open(id, source, analyses.remove(0), config)
         });
     }));
 }
 
-/// Analyzes `sources` and opens them as one mux tab once all are done.
-/// If any can't be analyzed, nothing opens.
+/// Opens `sources` as one mux tab once all are analyzed. If any can't be,
+/// nothing opens.
 fn open_mux(ctx: &Ctx, sources: Vec<SourceRef>) {
+    analyze_all(ctx, sources.clone(), Box::new(move |ctx, result| {
+        add_doc(ctx, sources.clone(), result, |id, analyses, config| {
+            Document::open_mux(id, sources, analyses, config)
+        });
+    }));
+}
+
+/// The analyses, or an error message; `Err(None)` if the user cancelled.
+type Analyses = Result<Vec<FileAnalysis>, Option<String>>;
+type AnalysesDone = Box<dyn FnOnce(&Ctx, Analyses) + Send>;
+
+/// Opens an analyzed document in a new, active tab, or reports the error.
+fn add_doc(
+    ctx: &Ctx,
+    sources: Vec<SourceRef>,
+    result: Analyses,
+    open: impl FnOnce(u64, Vec<FileAnalysis>, &AppConfig) -> Document,
+) {
+    ctx.with(|b, st| {
+        match result {
+            Ok(analyses) => {
+                let id = st.next_id;
+                st.next_id += 1;
+                st.docs.push(open(id, analyses, &st.config));
+                st.active = Some(st.docs.len() - 1);
+                st.show_browser = false;
+                st.show_settings = false;
+            }
+            Err(Some(message)) => st.error = format!("Could not open {message}"),
+            Err(None) => {}
+        }
+        sync_all(b, st);
+    });
+    // After a failure, what was extracted for it is of no use.
+    release_unused(ctx, sources);
+}
+
+/// Analyzes `sources`, extracting the ones inside archives first, then calls
+/// `done` with all analyses or the first failure.
+fn analyze_all(ctx: &Ctx, sources: Vec<SourceRef>, done: AnalysesDone) {
     let n = sources.len();
     ctx.with(|b, st| {
         st.loading += n;
         sync_nav(b, st);
     });
-    type Results = Vec<Option<Result<FileAnalysis, String>>>;
-    let results: Arc<Mutex<Results>> = Arc::new(Mutex::new(vec![None; n]));
-    for (i, source) in sources.iter().cloned().enumerate() {
+    type Results = Vec<Option<Result<FileAnalysis, Option<String>>>>;
+    let pending: Arc<Mutex<(Results, Option<AnalysesDone>)>> = Arc::new(Mutex::new((vec![None; n], Some(done))));
+    for (i, source) in sources.into_iter().enumerate() {
         let c = ctx.clone();
-        let results = results.clone();
-        let sources = sources.clone();
-        ctx.backend.analyze(source.clone(), Box::new(move |result| {
-            let all = {
-                let mut results = results.lock().unwrap();
-                results[i] = Some(result.map_err(|e| format!("Could not open {}: {}", source.file_name(), e.message)));
-                results.iter().all(Option::is_some).then(|| std::mem::take(&mut *results))
-            };
+        let pending = pending.clone();
+        extract_and_analyze(ctx, source, Box::new(move |result| {
             c.with(|b, st| {
                 st.loading = st.loading.saturating_sub(1);
-                if let Some(all) = all {
-                    match all.into_iter().flatten().collect::<Result<Vec<_>, _>>() {
-                        Ok(analyses) => {
-                            let id = st.next_id;
-                            st.next_id += 1;
-                            let doc = Document::open_mux(id, sources, analyses, &st.config);
-                            st.docs.push(doc);
-                            st.active = Some(st.docs.len() - 1);
-                            st.show_browser = false;
-                            st.show_settings = false;
-                        }
-                        Err(message) => st.error = message,
-                    }
-                }
-                sync_all(b, st);
+                sync_nav(b, st);
             });
+            let finished = {
+                let mut pending = pending.lock().unwrap();
+                pending.0[i] = Some(result);
+                let complete = pending.0.iter().all(Option::is_some);
+                complete.then(|| (std::mem::take(&mut pending.0), pending.1.take()))
+            };
+            if let Some((results, Some(done))) = finished {
+                done(&c, results.into_iter().flatten().collect());
+            }
         }));
     }
+}
+
+/// Analyzes one file. A file in an archive is extracted first, showing
+/// progress and a way to cancel (`Err(None)`).
+fn extract_and_analyze(
+    ctx: &Ctx,
+    source: SourceRef,
+    done: Box<dyn FnOnce(Result<FileAnalysis, Option<String>>) + Send>,
+) {
+    let name = source.file_name().to_string();
+    let analyze = {
+        let source = source.clone();
+        let name = name.clone();
+        move |ctx: &Ctx, done: Box<dyn FnOnce(Result<FileAnalysis, Option<String>>) + Send>| {
+            let done = move |r: Result<_, UiError>| done(r.map_err(|e| Some(format!("{name}: {}", e.message))));
+            ctx.backend.analyze(source, Box::new(done));
+        }
+    };
+    if !source.in_archive() {
+        return analyze(ctx, done);
+    }
+
+    let id = ctx.with(|b, st| {
+        let id = st.next_id;
+        st.next_id += 1;
+        st.extractions.push(Extraction { id, percent: 0, job: None, cancelled: false });
+        sync_nav(b, st);
+        id
+    });
+    let Some(id) = id else { return };
+    // Takes the extraction off the list; true if the user cancelled it.
+    let finish = move |ctx: &Ctx| {
+        ctx.with(|b, st| {
+            let cancelled = st.extractions.iter().any(|e| e.id == id && e.cancelled);
+            st.extractions.retain(|e| e.id != id);
+            sync_nav(b, st);
+            cancelled
+        })
+        .unwrap_or(true)
+    };
+    let c = ctx.clone();
+    ctx.backend.submit_extract(source, Box::new(move |result| {
+        let job = match result {
+            Ok(job) => job,
+            Err(e) => {
+                let cancelled = finish(&c);
+                return done(Err((!cancelled).then(|| format!("{name}: {}", e.message))));
+            }
+        };
+        let already_cancelled = c.with(|_, st| {
+            let extraction = st.extractions.iter_mut().find(|e| e.id == id);
+            extraction.is_some_and(|e| {
+                e.job = Some(job.clone());
+                e.cancelled
+            })
+        });
+        let c_progress = c.clone();
+        let on_progress: ProgressCallback = Box::new(move |p: JobProgress| {
+            c_progress.with(|b, st| {
+                if let Some(e) = st.extractions.iter_mut().find(|e| e.id == id) {
+                    e.percent = p.percent;
+                }
+                sync_nav(b, st);
+            });
+        });
+        let c_done = c.clone();
+        c.backend.watch_job(job.clone(), on_progress, Box::new(move |result| {
+            let cancelled = finish(&c_done);
+            match result {
+                _ if cancelled => done(Err(None)),
+                Ok(_) => analyze(&c_done, done),
+                Err(e) => done(Err(Some(format!("{name}: {}", e.message)))),
+            }
+        }));
+        if already_cancelled == Some(true) {
+            c.backend.cancel_job(job);
+        }
+    }));
+}
+
+/// Lets go of the extracted copies of `sources` that no open tab reads.
+fn release_unused(ctx: &Ctx, sources: Vec<SourceRef>) {
+    let unused: Vec<SourceRef> = ctx
+        .with(|_, st| {
+            let in_use = |s: &SourceRef| st.docs.iter().any(|d| d.sources().contains(&s));
+            sources.into_iter().filter(|s| s.in_archive() && !in_use(s)).collect()
+        })
+        .unwrap_or_default();
+    for source in unused {
+        ctx.backend.release(source);
+    }
+}
+
+/// Desktop: opens picked or dropped files, each in a tab or all as one mux.
+/// An archive with a single MKV file stands for that file; for archives with
+/// several, the browser opens to choose from them.
+fn open_picked(ctx: &Ctx, sources: Vec<SourceRef>, mux: bool) {
+    if !sources.is_empty() {
+        expand_archives(ctx, sources.into(), Picked { mux, ..Picked::default() });
+    }
+}
+
+#[derive(Default)]
+struct Picked {
+    mux: bool,
+    files: Vec<SourceRef>,
+    /// Archives (path, name) with several MKV files.
+    packs: Vec<(String, String)>,
+    problems: Vec<String>,
+}
+
+fn expand_archives(ctx: &Ctx, mut queue: VecDeque<SourceRef>, mut picked: Picked) {
+    let Some(source) = queue.pop_front() else {
+        return open_expanded(ctx, picked);
+    };
+    let path = match &source {
+        SourceRef::LocalPath(path) if source.is_archive() => path.clone(),
+        _ => {
+            picked.files.push(source);
+            return expand_archives(ctx, queue, picked);
+        }
+    };
+    ctx.with(|b, st| {
+        st.loading += 1;
+        sync_nav(b, st);
+    });
+    let c = ctx.clone();
+    ctx.backend.list_dir(path.clone(), String::new(), Box::new(move |result| {
+        c.with(|b, st| {
+            st.loading = st.loading.saturating_sub(1);
+            sync_nav(b, st);
+        });
+        let name = source.file_name().to_string();
+        match result {
+            Ok(listing) => match listing.entries.as_slice() {
+                [] => picked.problems.push(format!("There are no MKV files in “{name}”.")),
+                [only] => picked.files.push(SourceRef::LocalPath(only.path.clone())),
+                _ => picked.packs.push((path, name)),
+            },
+            Err(e) => picked.problems.push(format!("Could not open {name}: {}", e.message)),
+        }
+        expand_archives(&c, queue, picked);
+    }));
+}
+
+fn open_expanded(ctx: &Ctx, picked: Picked) {
+    let Picked { mux, files, packs, mut problems } = picked;
+    if packs.is_empty() && mux && files.len() < 2 {
+        problems.push("Choose two or more files to mux.".into());
+    }
+    if !problems.is_empty() {
+        show_error(ctx, problems.join(" "));
+    }
+    if let Some((first, _)) = packs.first().cloned() {
+        ctx.with(|b, st| {
+            // Files picked along with the archives start out ticked.
+            st.browse_selected = files;
+            st.browse_root = first.clone();
+            st.browse_path.clear();
+            st.show_browser = true;
+            st.show_settings = false;
+            let roots: Vec<RootRow> =
+                packs.into_iter().map(|(id, label)| RootRow { id: id.into(), label: label.into() }).collect();
+            b.set_volume_roots(ModelRc::new(VecModel::from(roots)));
+            b.set_browse_root(first.into());
+            b.set_browse_entries(ModelRc::default());
+            sync_all(b, st);
+            sync_browse(b, st);
+        });
+        list_dir(ctx);
+    } else if !mux {
+        for source in files {
+            open_source(ctx, source);
+        }
+    } else if files.len() >= 2 {
+        open_mux(ctx, files);
+    }
+}
+
+/// Reads the active document's files from disk again.
+fn refresh_doc(ctx: &Ctx) {
+    let doc = ctx.with(|_, st| {
+        let doc = st.active_doc().filter(|d| !d.job.is_busy())?;
+        Some((doc.id, doc.sources().into_iter().cloned().collect::<Vec<_>>()))
+    });
+    let Some(Some((id, sources))) = doc else { return };
+    analyze_all(ctx, sources.clone(), Box::new(move |ctx, result| {
+        ctx.with(|b, st| {
+            let State { docs, config, error, .. } = &mut *st;
+            match result {
+                Ok(analyses) => {
+                    // Unless it was closed, or a save started, meanwhile.
+                    if let Some(doc) = docs.iter_mut().find(|d| d.id == id && !d.job.is_busy()) {
+                        doc.refresh(analyses, config);
+                    }
+                }
+                Err(Some(message)) => *error = format!("Could not refresh {message}"),
+                Err(None) => {}
+            }
+            sync_all(b, st);
+        });
+        // The tab may have been closed meanwhile.
+        release_unused(ctx, sources);
+    }));
 }
 
 fn wire_navigation(window: &AppWindow, ctx: &Ctx) {
@@ -794,14 +1060,18 @@ fn wire_navigation(window: &AppWindow, ctx: &Ctx) {
 
     let c = ctx.clone();
     b.on_close_tab(move |i| {
-        c.with(|b, st| {
+        let closed = c.with(|b, st| {
             let i = i as usize;
-            if st.docs.get(i).is_none_or(|d| d.job.is_busy()) {
-                return;
+            // A tab waiting its turn in "Save all" can close; it leaves the
+            // queue.
+            if st.docs.get(i).is_none_or(|d| matches!(d.job, JobState::Running { .. })) {
+                return Vec::new();
             }
-            st.remove_doc(i);
+            let sources = st.remove_doc(i);
             sync_all(b, st);
+            sources
         });
+        release_unused(&c, closed.unwrap_or_default());
     });
 
     let c = ctx.clone();
@@ -809,11 +1079,7 @@ fn wire_navigation(window: &AppWindow, ctx: &Ctx) {
         if c.backend.capabilities().native_file_dialog {
             let c2 = c.clone();
             c.backend.pick_open_paths(Box::new(move |result| match result {
-                Ok(sources) => {
-                    for source in sources {
-                        open_source(&c2, source);
-                    }
-                }
+                Ok(sources) => open_picked(&c2, sources, false),
                 Err(e) => show_error(&c2, e.message),
             }));
         } else {
@@ -827,9 +1093,7 @@ fn wire_navigation(window: &AppWindow, ctx: &Ctx) {
         if c.backend.capabilities().native_file_dialog {
             let c2 = c.clone();
             c.backend.pick_open_paths(Box::new(move |result| match result {
-                Ok(sources) if sources.is_empty() => {}
-                Ok(sources) if sources.len() < 2 => show_error(&c2, "Choose two or more files to mux.".into()),
-                Ok(sources) => open_mux(&c2, sources),
+                Ok(sources) => open_picked(&c2, sources, true),
                 Err(e) => show_error(&c2, e.message),
             }));
         } else {
@@ -850,6 +1114,27 @@ fn wire_navigation(window: &AppWindow, ctx: &Ctx) {
     });
 
     let c = ctx.clone();
+    b.on_cancel_extraction(move || {
+        let jobs: Vec<JobId> = c
+            .with(|_, st| {
+                st.extractions
+                    .iter_mut()
+                    .filter_map(|e| {
+                        e.cancelled = true;
+                        e.job.clone()
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for job in jobs {
+            c.backend.cancel_job(job);
+        }
+    });
+
+    let c = ctx.clone();
+    b.on_refresh_file(move || refresh_doc(&c));
+
+    let c = ctx.clone();
     b.on_dismiss_error(move || {
         c.with(|b, st| {
             st.error.clear();
@@ -859,7 +1144,7 @@ fn wire_navigation(window: &AppWindow, ctx: &Ctx) {
 }
 
 // ---------------------------------------------------------------------------
-// Volume browser (web)
+// Volume browser: the libraries on the web, picked archives on desktop
 // ---------------------------------------------------------------------------
 
 /// Shows the library browser with a fresh listing.
@@ -881,7 +1166,7 @@ fn sync_browse(b: &Bridge, st: &State) {
     let model = b.get_browse_entries();
     for i in 0..model.row_count() {
         let Some(mut row) = model.row_data(i) else { continue };
-        let source = SourceRef::ServerPath { root_id: root_id.clone(), path: row.path.to_string() };
+        let source = st.browse_source(&root_id, &row.path);
         let selected = !row.is_dir && st.browse_selected.contains(&source);
         if row.selected != selected {
             row.selected = selected;
@@ -914,18 +1199,21 @@ fn delete_files(ctx: &Ctx, mut queue: VecDeque<SourceRef>, keep: Option<u64>, de
         let mut failures = failures;
         let deleted = match result {
             Ok(()) => {
-                c.with(|b, st| {
+                let closed = c.with(|b, st| {
                     st.browse_selected.retain(|s| *s != source);
+                    let mut closed = Vec::new();
                     while let Some(i) = st
                         .docs
                         .iter()
                         .position(|d| Some(d.id) != keep && !d.job.is_busy() && d.sources().contains(&&source))
                     {
-                        st.remove_doc(i);
+                        closed.extend(st.remove_doc(i));
                     }
                     sync_all(b, st);
                     sync_browse(b, st);
+                    closed
                 });
+                release_unused(&c, closed.unwrap_or_default());
                 deleted + 1
             }
             Err(e) => {
@@ -942,7 +1230,9 @@ fn load_roots(ctx: &Ctx) {
     ctx.backend.list_roots(Box::new(move |result| {
         let first = c.with(|b, st| match result {
             Ok(roots) => {
-                b.set_volume_roots(strings(roots.iter().map(|r| r.id.clone())));
+                let rows: Vec<RootRow> =
+                    roots.iter().map(|r| RootRow { id: r.id.clone().into(), label: r.label.clone().into() }).collect();
+                b.set_volume_roots(ModelRc::new(VecModel::from(rows)));
                 let first = roots.first().map(|r| r.id.clone());
                 if let Some(first) = &first {
                     st.browse_root = first.clone();
@@ -977,11 +1267,13 @@ fn list_dir(ctx: &Ctx) {
                 let rows: Vec<DirRow> = listing
                     .entries
                     .iter()
-                    .filter(|e| e.is_dir || e.name.to_ascii_lowercase().ends_with(".mkv"))
+                    .filter(|e| e.is_dir || e.is_archive || e.name.to_ascii_lowercase().ends_with(".mkv"))
                     .map(|e| DirRow {
                         name: e.name.clone().into(),
                         path: e.path.clone().into(),
-                        is_dir: e.is_dir,
+                        is_dir: e.is_dir || e.is_archive,
+                        is_archive: e.is_archive,
+                        deletable: !e.is_dir && !e.is_archive && !st.browse_source(&root, &e.path).in_archive(),
                         selected: false,
                     })
                     .collect();
@@ -1015,8 +1307,18 @@ fn wire_browser(window: &AppWindow, ctx: &Ctx) {
         if is_dir {
             c.with(|_, st| st.browse_path = path.to_string());
             list_dir(&c);
-        } else if let Some(root_id) = c.with(|_, st| st.browse_root.clone()) {
-            open_source(&c, SourceRef::ServerPath { root_id, path: path.to_string() });
+        } else if let Some(source) = c.with(|_, st| st.browse_source(&st.browse_root, &path)) {
+            open_source(&c, source);
+        }
+    });
+
+    let c = ctx.clone();
+    b.on_browse_refresh(move || {
+        // No library yet: listing them failed, so try that again.
+        if c.with(|_, st| st.browse_root.is_empty()) == Some(true) {
+            load_roots(&c);
+        } else {
+            list_dir(&c);
         }
     });
 
@@ -1032,7 +1334,7 @@ fn wire_browser(window: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     b.on_browse_select(move |path, selected| {
         c.with(|b, st| {
-            let source = SourceRef::ServerPath { root_id: b.get_browse_root().to_string(), path: path.to_string() };
+            let source = st.browse_source(&b.get_browse_root(), &path);
             st.browse_selected.retain(|s| *s != source);
             if selected {
                 st.browse_selected.push(source);
@@ -1047,6 +1349,18 @@ fn wire_browser(window: &AppWindow, ctx: &Ctx) {
             st.browse_selected.clear();
             sync_browse(b, st);
         });
+    });
+
+    let c = ctx.clone();
+    b.on_browse_open_selected(move || {
+        let sources = c.with(|b, st| {
+            let sources = std::mem::take(&mut st.browse_selected);
+            sync_browse(b, st);
+            sources
+        });
+        for source in sources.unwrap_or_default() {
+            open_source(&c, source);
+        }
     });
 
     let c = ctx.clone();
@@ -1067,7 +1381,7 @@ fn wire_browser(window: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     b.on_browse_delete(move |path| {
         c.with(|b, st| {
-            st.pending_delete = vec![SourceRef::ServerPath { root_id: b.get_browse_root().to_string(), path: path.to_string() }];
+            st.pending_delete = vec![st.browse_source(&b.get_browse_root(), &path)];
             sync_browse(b, st);
         });
     });
@@ -1075,6 +1389,10 @@ fn wire_browser(window: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     b.on_browse_delete_selected(move || {
         c.with(|b, st| {
+            if st.browse_selected.iter().any(SourceRef::in_archive) {
+                st.error = "Files inside an archive can't be deleted; untick them first.".into();
+                return sync_nav(b, st);
+            }
             st.pending_delete = st.browse_selected.clone();
             sync_browse(b, st);
         });
@@ -1111,7 +1429,7 @@ fn wire_browser(window: &AppWindow, ctx: &Ctx) {
     let c = ctx.clone();
     b.on_browse_close(move || {
         c.with(|b, st| {
-            if !st.docs.is_empty() {
+            if st.native || !st.docs.is_empty() {
                 st.show_browser = false;
                 sync_all(b, st);
             }
@@ -1814,5 +2132,20 @@ mod tests {
         assert_eq!(episodes_from_text("x"), Vec::<u32>::new());
         assert_eq!(episodes_to_text(&[2, 3, 4]), "2-4");
         assert_eq!(episodes_to_text(&[1, 5]), "1,5");
+    }
+
+    #[test]
+    fn rows_update_without_replacing_the_model() {
+        let model = ModelRc::new(VecModel::from(vec![1, 2, 3]));
+        let replaced = |_| panic!("a new model would drop clicks in progress");
+        set_rows(model.clone(), vec![1, 5], replaced);
+        assert_eq!(model.iter().collect::<Vec<_>>(), [1, 5]);
+        set_rows(model.clone(), vec![1, 5, 6], replaced);
+        assert_eq!(model.iter().collect::<Vec<_>>(), [1, 5, 6]);
+
+        // The initial, empty property value isn't a VecModel.
+        let mut new = None;
+        set_rows(ModelRc::<i32>::default(), vec![7], |m| new = Some(m));
+        assert_eq!(new.unwrap().iter().collect::<Vec<_>>(), [7]);
     }
 }

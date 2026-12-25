@@ -1,8 +1,9 @@
-// Server-side file browser (web build only): the browser can't touch the
+// File browser. On the web it shows the server's libraries: the browser can't touch the
 // container's filesystem, so directories are listed through the API and
 // every path is resolved/validated server-side. Files can be ticked (across
 // folders) to mux them into one file or delete them; deleting always asks
-// first.
+// first. An archive opens like a folder and lists the MKV files inside. On
+// desktop, where native dialogs open files, only archives are shown here.
 
 import { ListView, ScrollView } from "std-widgets.slint";
 import {
@@ -82,7 +83,13 @@ component SelectionBar inherits HorizontalLayout {
         accessible-name: "Clear selection";
         clicked => { Bridge.browse-clear-selection(); }
     }
-    Button {
+    if Bridge.native-dialogs: Button {
+        text: "Open";
+        icon: Icons.plus;
+        accessible-name: "Open selected files in tabs";
+        clicked => { Bridge.browse-open-selected(); }
+    }
+    if !Bridge.native-dialogs: Button {
         text: Viewport.sm ? "Delete" : "";
         icon: Icons.trash;
         variant: ButtonVariant.danger;
@@ -108,23 +115,24 @@ component BrowserBody inherits VerticalLayout {
         VerticalLayout {
             spacing: Theme.space-1;
             horizontal-stretch: 1;
-            DisplayText { text: "Library"; }
+            DisplayText { text: Bridge.native-dialogs ? "Archive" : "Library"; }
             HorizontalLayout {
                 alignment: start;
                 AccentMark { }
             }
             SecondaryText {
-                text: "Choose a file to open it in a new tab, or tick several to mux them into one file. Only .mkv files are shown.";
+                text: "Choose a file to open it in a new tab, or tick several to mux them into one file. "
+                    + (Bridge.native-dialogs ? "Only .mkv files are shown." : "Only .mkv files, and archives with .mkv files inside, are shown.");
                 wrap: word-wrap;
             }
         }
-        if Bridge.tabs.length > 0: VerticalLayout {
+        if Bridge.native-dialogs || Bridge.tabs.length > 0: VerticalLayout {
             alignment: center;
             Button {
                 text: Viewport.sm ? "Close" : "";
                 icon: Icons.close;
                 variant: ButtonVariant.ghost;
-                accessible-name: "Close library";
+                accessible-name: Bridge.native-dialogs ? "Close archive" : "Close library";
                 clicked => { Bridge.browse-close(); }
             }
         }
@@ -140,11 +148,11 @@ component BrowserBody inherits VerticalLayout {
         roots-row := HorizontalLayout {
             spacing: Theme.space-2;
             alignment: start;
-            for root-id in Bridge.volume-roots: Button {
-                text: root-id;
-                icon: Icons.folder;
-                selected: root-id == Bridge.browse-root;
-                clicked => { Bridge.browse-root-selected(root-id); }
+            for volume in Bridge.volume-roots: Button {
+                text: volume.label;
+                icon: Bridge.native-dialogs ? Icons.layers : Icons.folder;
+                selected: volume.id == Bridge.browse-root;
+                clicked => { Bridge.browse-root-selected(volume.id); }
             }
         }
     }
@@ -161,7 +169,7 @@ component BrowserBody inherits VerticalLayout {
                 padding-top: Theme.space-2;
                 padding-bottom: Theme.space-2;
                 spacing: Theme.space-2;
-                Button {
+                if !Bridge.native-dialogs: Button {
                     icon: Icons.arrow-up;
                     variant: ButtonVariant.ghost;
                     width: self.height;
@@ -170,12 +178,21 @@ component BrowserBody inherits VerticalLayout {
                     clicked => { Bridge.browse-up(); }
                 }
                 SecondaryText {
-                    text: Bridge.browse-root == "" ? "Pick a library to browse." : Bridge.browse-root + ":/" + Bridge.browse-path;
+                    text: Bridge.browse-root == "" ? "Pick a library to browse."
+                        : (Bridge.native-dialogs ? Bridge.browse-root : Bridge.browse-root + ":/" + Bridge.browse-path);
                     overflow: elide;
                     horizontal-stretch: 1;
                 }
                 CaptionText {
                     text: Bridge.browse-entries.length == 1 ? "1 item" : Bridge.browse-entries.length + " items";
+                }
+                VerticalLayout {
+                    alignment: center;
+                    IconButton {
+                        icon: Icons.refresh;
+                        accessible-name: "Refresh";
+                        clicked => { Bridge.browse-refresh(); }
+                    }
                 }
             }
             Divider { }
@@ -201,11 +218,11 @@ component BrowserBody inherits VerticalLayout {
                     }
                     NavItem {
                         text: entry.name;
-                        icon: entry.is-dir ? Icons.folder : Icons.video;
+                        icon: entry.is-archive ? Icons.layers : (entry.is-dir ? Icons.folder : Icons.video);
                         icon-tone: entry.is-dir ? Tone.accent : Tone.video;
                         clicked => { Bridge.browse-entry-activated(entry.path, entry.is-dir); }
                     }
-                    if !entry.is-dir: VerticalLayout {
+                    if entry.deletable: VerticalLayout {
                         alignment: center;
                         IconButton {
                             icon: Icons.trash;

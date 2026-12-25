@@ -12,7 +12,7 @@ mod error;
 
 pub use error::VolumeError;
 
-use mkv_types::{DirEntry, RootInfo};
+use mkv_types::{is_archive_name, DirEntry, RootInfo};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone)]
@@ -166,6 +166,7 @@ impl VolumeManager {
                 format!("{}/{}", relative.trim_end_matches('/'), name)
             };
             entries.push(DirEntry {
+                is_archive: metadata.is_file() && is_archive_name(&name),
                 name,
                 path: child_rel,
                 is_dir: metadata.is_dir(),
@@ -328,6 +329,17 @@ mod tests {
         assert_eq!(entries[0].name, "Season 1");
         assert_eq!(entries[1].name, "top.mkv");
         assert_eq!(entries[1].size, Some(4));
+    }
+
+    #[test]
+    fn list_dir_marks_archives() {
+        let (tmp, manager) = make_manager();
+        let library = tmp.path().join("library");
+        fs::write(library.join("pack.zip"), b"fake").unwrap();
+        fs::create_dir(library.join("folder.zip")).unwrap();
+        let archives: Vec<String> =
+            manager.list_dir("movies", "").unwrap().into_iter().filter(|e| e.is_archive).map(|e| e.name).collect();
+        assert_eq!(archives, ["pack.zip"], "a folder named like an archive is still a folder");
     }
 
     #[test]

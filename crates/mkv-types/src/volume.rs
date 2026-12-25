@@ -14,6 +14,9 @@ pub struct DirEntry {
     /// or probe API.
     pub path: String,
     pub is_dir: bool,
+    /// An archive (zip, 7z, rar, …), browsable like a folder.
+    #[serde(default)]
+    pub is_archive: bool,
     pub size: Option<u64>,
 }
 

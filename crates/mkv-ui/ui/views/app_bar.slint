@@ -102,7 +102,7 @@ component FileTab inherits Rectangle {
             IconButton {
                 icon: Icons.close;
                 size: ControlSize.small;
-                enabled: !root.data.busy;
+                enabled: root.data.closable;
                 on-confetti: root.active;
                 accessible-name: "Close " + root.data.title;
                 clicked => { root.close(); }
@@ -218,7 +218,16 @@ export component AppBar inherits Rectangle {
                 alignment: center;
                 StatusDot { tone: Tone.accent; }
             }
-            if Viewport.sm: CaptionText { text: "Analyzing…"; }
+            if Viewport.sm: CaptionText { text: Bridge.loading-text; }
+            if Bridge.extracting: VerticalLayout {
+                alignment: center;
+                IconButton {
+                    icon: Icons.close;
+                    size: ControlSize.small;
+                    accessible-name: "Cancel extracting";
+                    clicked => { Bridge.cancel-extraction(); }
+                }
+            }
         }
         VerticalLayout {
             alignment: center;
