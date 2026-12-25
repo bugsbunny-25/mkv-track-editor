@@ -37,7 +37,10 @@ impl IntoResponse for AppError {
 
 impl From<mkv_core::CoreError> for AppError {
     fn from(e: mkv_core::CoreError) -> Self {
-        AppError::internal(e.to_string())
+        match &e {
+            mkv_core::CoreError::Archive(_) => AppError::bad_request(e.to_string()),
+            _ => AppError::internal(e.to_string()),
+        }
     }
 }
 

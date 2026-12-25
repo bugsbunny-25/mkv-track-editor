@@ -1,6 +1,6 @@
 // Full-window drop target shown while files are dragged over the window
 // (desktop). Tells the user up front whether the drop will open anything:
-// only MKV video is accepted.
+// only MKV video, and archives that may hold some, are accepted.
 
 import { Theme, Tone, Viewport, Icons, IconTile, TitleText, SecondaryText, Confetti, ConfettiShape } from "../components/index.slint";
 import { Bridge, DropState } from "../bridge.slint";
@@ -57,14 +57,14 @@ export component DropOverlay inherits Rectangle {
                 wrap: word-wrap;
                 font-size: Theme.font-display;
                 text: !root.accepting
-                    ? "Only MKV video files can be opened"
-                    : (Bridge.drop-count == 1 ? "Drop to open 1 MKV file" : "Drop to open " + Bridge.drop-count + " MKV files");
+                    ? "Only MKV video files and archives can be opened"
+                    : (Bridge.drop-count == 1 ? "Drop to open 1 file" : "Drop to open " + Bridge.drop-count + " files");
             }
             SecondaryText {
                 horizontal-alignment: center;
                 wrap: word-wrap;
                 text: root.accepting
-                    ? "Each file opens in its own tab. Other files in the drop are skipped."
+                    ? "Each MKV file opens in its own tab. Archives show the MKV files inside."
                     : "Other formats can't be edited. Convert them to Matroska (.mkv) first.";
             }
         }

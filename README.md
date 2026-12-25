@@ -21,7 +21,20 @@ fallback, HDR10+, HLG, Atmos, DTS:X, channel layouts, subtitle event counts).
 
 - **Tabs** — open many files; each tab shows a status dot (pending changes,
   saving %, saved, failed). "Apply to all" / "Save all" for batches.
-- **Drag and drop** (desktop) — drop MKV files onto the window to open them.
+- **Archives** — open MKV files inside zip, 7z, rar and tar archives, also
+  split ones (`.part1.rar`, `.rar` + `.r00`, `.7z.001`). On the web an archive
+  opens like a folder in the library, which only shows archives with MKV
+  files inside. On desktop, opening an archive with one MKV file opens that
+  file; with several, it lists them to open or mux the ones you tick. Files
+  of an archive can be muxed with each other, with files of other archives
+  and with ordinary files. The file is first extracted in full to a
+  temporary folder (see `MKV_EXTRACT_DIR`) and deleted when its tab is
+  closed. The archive itself is never changed or deleted.
+  Password-protected archives aren't supported.
+- **Refresh** — the button in the library lists the folder again; the one in
+  a file's header reads the file from disk again. Your edits stay unless
+  the file has changed.
+- **Drag and drop** (desktop) — drop MKV files or archives onto the window to open them.
   The window shows whether a drag will be accepted; other files (MP4, MOV,
   images, …) are skipped with a message, since only Matroska can be edited.
 - **Tracks** — keep/drop (dropped tracks stay visible, dimmed), reorder within
@@ -50,7 +63,7 @@ fallback, HDR10+, HLG, Atmos, DTS:X, channel layouts, subtitle event counts).
   bar. It never applies when saving over the original (an in-place edit),
   only after a successful save, and not while another tab is still saving
   the same file. A tab whose original was deleted can't be saved again;
-  open the new file to keep editing.
+  open the new file to keep editing. Files inside archives are kept.
 - **Notices** — warnings about a file (a missing language, image
   attachments to be removed, …) can be dismissed one by one or all at
   once; several collapse to one with a "Show all" button, and all image
@@ -159,7 +172,7 @@ checked), followed by CRAV, HTSR (Hotstar and JioHotstar/JHS), JC, ZEE5, SONYLIV
 crates/
   mkv-types/     shared data model — no I/O, compiles to wasm too
   mkv-profiles/  labels, profile rules, release-name parser, naming templates — pure, compiles to wasm
-  mkv-core/      mkvmerge/mkvpropedit/mediainfo execution, command construction, config file store — native
+  mkv-core/      mkvmerge/mkvpropedit/mediainfo/7-Zip execution, command construction, config file store — native
   mkv-volume/    path-traversal-safe volume browsing — server only
   mkv-ui/        shared .slint UI + Backend trait + view-model — native and wasm
   mkv-desktop/   native binary (rfd dialogs + mkv-core in-process)
@@ -245,6 +258,9 @@ frames that can't follow the design.
   check for them at startup and fail fast with a clear message.
   - macOS: `brew install mkvtoolnix media-info`
   - Debian/Ubuntu: `apt install mkvtoolnix mediainfo`
+- **7-Zip** (`7zz` or `7z`), optional: only needed to open archives.
+  - macOS: `brew install sevenzip`
+  - Debian/Ubuntu: `apt install 7zip 7zip-rar`
 - For the web build without Docker: `rustup target add wasm32-unknown-unknown` and
   `cargo install wasm-pack --locked`.
 - **Docker** (with Compose) to build/run the container.
@@ -266,7 +282,7 @@ Linux (x86_64, arm64):
 brew install bugsbunny-25/tap/mkv-track-editor
 ```
 
-Both also install MKVToolNix and MediaInfo, and put `mkv-track-editor` on
+Both also install MKVToolNix, MediaInfo and 7-Zip, and put `mkv-track-editor` on
 your `PATH`. On macOS the cask installs `MKV Track Editor.app` into
 `/Applications`, and `brew upgrade` / `brew uninstall --cask` keep it
 there or remove it. The app isn't notarized by Apple, so macOS blocks its
@@ -371,6 +387,8 @@ architecture natively.
 | `MKV_STATIC_DIR` | `static` | Directory with `index.html` and the wasm `pkg/`. |
 | `PORT` | `8080` | HTTP port. |
 | `MKV_MKVMERGE_BIN` / `MKV_MKVPROPEDIT_BIN` / `MKV_MEDIAINFO_BIN` | `mkvmerge` / `mkvpropedit` / `mediainfo` | Override tool paths. |
+| `MKV_7Z_BIN` | first of `7zz`, `7z`, `7za` on `PATH` | 7-Zip, for opening archives. |
+| `MKV_EXTRACT_DIR` | server: `mkv-track-editor` in the temporary directory; desktop: OS cache dir | Where MKV files inside archives are extracted while in use. Needs room for the whole files. |
 | `RUST_LOG` | *(unset)* | Log filter, e.g. `info`, `mkv_server=debug`. |
 
 ## HTTP API (server)
@@ -378,14 +396,19 @@ architecture natively.
 | Method | Path | |
 |---|---|---|
 | GET | `/api/volumes` | Configured library roots |
-| GET | `/api/browse/{root}?path=` | Directory listing |
+| GET | `/api/browse/{root}?path=` | Directory listing, or the MKV files of an archive |
 | POST | `/api/analyze` | `{root_id, path}` → mkvmerge probe + MediaInfo analysis + report sections |
+| POST | `/api/extract` | `{root_id, path}` of a file in an archive → job that extracts it (optional; the other calls extract it if needed) |
+| DELETE | `/api/extracted/{root}?path=` | The extracted copy is no longer needed (else deleted after 6 idle hours) |
 | DELETE | `/api/files/{root}?path=` | Permanently delete one `.mkv` file |
 | GET / PUT | `/api/config` | Profiles + naming (validated before saving) |
 | POST | `/api/jobs` | Submit a remux/edit; output name is resolved inside the output root |
 | POST | `/api/mux` | Submit a mux of several files (`inputs`, `tracks`, `output_path`) into the output root |
 | GET | `/api/jobs/{id}/events` | SSE progress stream |
 | POST | `/api/jobs/{id}/cancel` | Cancel (kills the tool process) |
+
+A file inside an archive has the path `<archive>!/<path in the archive>`,
+e.g. `packs/season.zip!/ep1.mkv`.
 
 Every client path is resolved by `mkv-volume`, which rejects absolute paths,
 `..` traversal and symlink escapes; MediaInfo's absolute file path is replaced
@@ -397,8 +420,8 @@ with the bare file name before analysis results leave the server.
 # Unit tests — no external tools needed (process execution is mocked)
 cargo test --workspace
 
-# Real-binary integration tests (need mkvmerge, mkvpropedit, mediainfo and
-# ffmpeg for fixtures; skipped automatically when missing)
+# Real-binary integration tests (need mkvmerge, mkvpropedit, mediainfo, 7-Zip
+# and ffmpeg for fixtures; skipped automatically when missing)
 cargo test -p mkv-core --test real_binaries
 ```
 

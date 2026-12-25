@@ -1,3 +1,4 @@
+pub mod archive;
 pub mod config_store;
 pub mod error;
 pub mod mediainfo;
@@ -8,6 +9,7 @@ pub mod process;
 pub mod propedit;
 pub mod remux;
 
+pub use archive::{Archives, SourceFile};
 pub use error::CoreError;
 pub use mediainfo::analyze;
 pub use plan::ExecutionStrategy;

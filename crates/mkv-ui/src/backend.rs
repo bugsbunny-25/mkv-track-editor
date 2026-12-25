@@ -12,7 +12,8 @@
 
 use mkv_profiles::AppConfig;
 use mkv_types::{
-    AttachmentInfo, DirListing, FileAnalysis, JobId, JobOutcome, JobProgress, MuxTrack, RootInfo, TrackEdit,
+    is_archive_name, split_archive_path, AttachmentInfo, DirListing, FileAnalysis, JobId, JobOutcome, JobProgress, MuxTrack, RootInfo,
+    TrackEdit,
 };
 
 /// Where a source or output file lives, as produced by one platform's own
@@ -27,12 +28,25 @@ pub enum SourceRef {
 }
 
 impl SourceRef {
+    fn path(&self) -> &str {
+        match self {
+            SourceRef::LocalPath(path) | SourceRef::ServerPath { path, .. } => path,
+        }
+    }
+
+    /// An archive, which may hold several MKV files.
+    pub fn is_archive(&self) -> bool {
+        is_archive_name(self.path())
+    }
+
+    /// A file inside an archive. The archive is never modified or deleted.
+    pub fn in_archive(&self) -> bool {
+        split_archive_path(self.path()).is_some()
+    }
+
     /// Just the file name, for tab titles and the release-name parser.
     pub fn file_name(&self) -> &str {
-        let path = match self {
-            SourceRef::LocalPath(p) => p,
-            SourceRef::ServerPath { path, .. } => path,
-        };
+        let path = self.path();
         path.rsplit(['/', '\\']).next().unwrap_or(path)
     }
 
@@ -82,6 +96,8 @@ pub trait Backend: Send + Sync + 'static {
     fn capabilities(&self) -> BackendCapabilities;
 
     fn list_roots(&self, cb: UiCallback<Vec<RootInfo>>);
+    /// Web: a folder of a library root, or the MKV files of an archive in
+    /// it. Desktop: the MKV files of the archive at the local path `root_id`.
     fn list_dir(&self, root_id: String, path: String, cb: UiCallback<DirListing>);
 
     /// Desktop: native multi-select "Open" dialog. An empty list means the
@@ -90,6 +106,14 @@ pub trait Backend: Send + Sync + 'static {
 
     /// mkvmerge probe + MediaInfo analysis of one file.
     fn analyze(&self, source: SourceRef, cb: UiCallback<FileAnalysis>);
+
+    /// Extracts a file of an archive so the other calls can read it at
+    /// once (they'd extract it themselves, without progress). Watched and
+    /// cancelled like any other job; the outcome's path is empty.
+    fn submit_extract(&self, source: SourceRef, cb: UiCallback<JobId>);
+
+    /// The extracted copy of a file of an archive isn't needed any more.
+    fn release(&self, source: SourceRef);
 
     /// Desktop: native "Save As" dialog, starting next to `source` with
     /// `suggested_name` prefilled. `Ok(None)` means cancelled.

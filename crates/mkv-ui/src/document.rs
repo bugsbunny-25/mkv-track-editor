@@ -141,6 +141,41 @@ impl Document {
         doc
     }
 
+    /// Every file is inside an archive; those are never deleted.
+    pub fn sources_archived(&self) -> bool {
+        self.sources().iter().all(|s| s.in_archive())
+    }
+
+    /// Takes in the files as they are on disk now (`analyses` in source
+    /// order). If they changed, the tracks are proposed afresh, since edits
+    /// were made to tracks that may be gone; otherwise all edits stay.
+    pub fn refresh(&mut self, analyses: Vec<FileAnalysis>, config: &AppConfig) {
+        let (analysis, mux) = match &self.mux {
+            Some(old) => {
+                let (analysis, mux) = mux::combine(old.sources.clone(), analyses);
+                (analysis, Some(Mux { video_from: old.video_from, ..mux }))
+            }
+            None => match analyses.into_iter().next() {
+                Some(analysis) => (analysis, None),
+                None => return,
+            },
+        };
+        // They could be read, so they exist (again).
+        self.sources_deleted = false;
+        if analysis == self.analysis {
+            return;
+        }
+        // A language the user picked stays; a guessed one is guessed again.
+        if self.original_language == guess_original_language(&self.analysis) {
+            self.original_language = guess_original_language(&analysis);
+        }
+        self.analysis = analysis;
+        self.mux = mux;
+        self.info_section = 0;
+        self.job = JobState::Idle;
+        self.apply_profile(config);
+    }
+
     /// Tab title: the file name, or for a mux its first file's name and
     /// how many more it combines.
     pub fn title(&self) -> String {
@@ -213,7 +248,7 @@ impl Document {
     /// The files to delete once a save to `output` succeeds: none when the
     /// option is off; otherwise the source, or for a mux the files the
     /// output takes tracks from (not those none of whose tracks are kept).
-    /// Never the output itself. (An in-place edit is caught again when the
+    /// Never the output itself, nor a file in an archive. (An in-place edit is caught again when the
     /// job reports it, since two paths can name the same file.)
     pub fn sources_to_delete(&self, output: &SourceRef) -> Vec<SourceRef> {
         if !self.delete_sources {
@@ -223,7 +258,7 @@ impl Document {
             Some(_) => self.mux_job().map(|(inputs, _)| inputs.into_iter().map(|(s, _)| s).collect()).unwrap_or_default(),
             None => vec![self.source.clone()],
         };
-        sources.into_iter().filter(|s| s != output).collect()
+        sources.into_iter().filter(|s| s != output && !s.in_archive()).collect()
     }
 
     /// The warnings the user hasn't dismissed.
@@ -1075,6 +1110,59 @@ mod tests {
         assert!(doc.has_changes());
         // Naming comes from the file the video is taken from.
         assert_eq!(doc.metadata.release_group, "GRP");
+    }
+
+    #[test]
+    fn refreshing_keeps_edits_unless_the_file_changed() {
+        let (mut doc, config) = open();
+        let sub = row_of(&doc, 4);
+        doc.set_name(sub, "My subs");
+        doc.sources_deleted = true;
+        doc.refresh(vec![analysis()], &config);
+        assert_eq!(doc.rows[sub].edit.name.as_deref(), Some("My subs"));
+        assert!(!doc.sources_deleted);
+
+        // Replaced by a file with one French audio track.
+        doc.output_name = "custom.mkv".into();
+        doc.output_overridden = true;
+        let mut changed = analysis();
+        changed.probe.tracks.retain(|t| t.id < 2);
+        changed.probe.tracks[1].language = Some("fre".into());
+        doc.refresh(vec![changed], &config);
+        assert_eq!(doc.rows.len(), 2);
+        assert_eq!(doc.original_language.as_deref(), Some("fr"));
+        assert_eq!(doc.output_name, "custom.mkv");
+    }
+
+    #[test]
+    fn refreshing_a_mux_keeps_the_chosen_video() {
+        let (mut doc, config) = open_mux();
+        doc.set_video_from(Some(0), &config);
+        let mut second = analysis();
+        second.probe.tracks.truncate(2);
+        doc.refresh(vec![analysis(), second], &config);
+        assert_eq!(doc.video_input(), Some(0));
+        assert_eq!(doc.rows.len(), 8);
+    }
+
+    #[test]
+    fn files_in_archives_are_never_deleted() {
+        let config = AppConfig::default();
+        let output = SourceRef::LocalPath("/out/Movie (2020).mkv".into());
+        let packed = SourceRef::LocalPath("/lib/pack.zip!/Movie.2020.1080p.BluRay.x264-GRP.mkv".into());
+        let doc = Document::open(1, packed.clone(), analysis(), &config);
+        assert_eq!(doc.metadata.release_group, "GRP", "named after the file, not the archive");
+        assert!(doc.sources_archived() && doc.delete_sources);
+        assert!(doc.sources_to_delete(&output).is_empty());
+
+        // In a mux, only the ordinary file goes.
+        let plain = SourceRef::LocalPath("/lib/b.mkv".into());
+        let mut doc = Document::open_mux(1, vec![packed, plain.clone()], vec![analysis(), analysis()], &config);
+        for row in 0..doc.rows.len() {
+            doc.set_keep(row, true, &config);
+        }
+        assert!(!doc.sources_archived());
+        assert_eq!(doc.sources_to_delete(&output), [plain]);
     }
 
     #[test]

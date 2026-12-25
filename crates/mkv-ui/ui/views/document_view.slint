@@ -7,7 +7,7 @@
 
 import { ScrollView } from "std-widgets.slint";
 import {
-    Select, TextField, Theme, Tone, Viewport, Icons, IconTile, Badge, Button, ButtonVariant, ControlSize,
+    Select, TextField, Theme, Tone, Viewport, Icons, IconTile, Badge, Button, IconButton, ButtonVariant, ControlSize,
     SegmentedControl, ToggleRow, Card, Banner, ProgressBar, FormField, AccentMark, DisplayText, CaptionText,
     OverlineText,
 } from "../components/index.slint";
@@ -54,6 +54,16 @@ component DocTitle inherits VerticalLayout {
     }
 }
 
+component RefreshButton inherits VerticalLayout {
+    alignment: center;
+    IconButton {
+        icon: Icons.refresh;
+        enabled: !Bridge.busy && !Bridge.loading;
+        accessible-name: "Refresh from disk";
+        clicked => { Bridge.refresh-file(); }
+    }
+}
+
 component DocumentHeader inherits Card {
     header-hover := TouchArea { }
 
@@ -76,6 +86,7 @@ component DocumentHeader inherits Card {
                 }
             }
             DocTitle { }
+            RefreshButton { }
             VerticalLayout {
                 alignment: center;
                 PageSwitcher { }
@@ -93,6 +104,7 @@ component DocumentHeader inherits Card {
                     IconTile { icon: Icons.movie; tone: Tone.accent; size: Theme.tile-md + 8px; }
                 }
                 DocTitle { }
+                RefreshButton { }
             }
             PageSwitcher { fill: true; }
         }
@@ -112,11 +124,13 @@ component VideoFromField inherits FormField {
 // Whether the file(s) the output is made from are deleted once it's saved.
 component DeleteSourcesRow inherits ToggleRow {
     label: Bridge.doc-mux ? "Delete the source files after saving" : "Delete the original after saving";
-    description: Bridge.doc-mux
+    description: Bridge.sources-archived
+        ? "Not for files inside an archive: the archive is always kept."
+        : Bridge.doc-mux
         ? "Only once the muxed file is saved. Files none of whose tracks are kept are left alone."
         : "Only once the new file is saved. Never when saving over the original.";
-    checked: Bridge.delete-sources;
-    enabled: !Bridge.busy && !Bridge.sources-deleted;
+    checked: Bridge.delete-sources && !Bridge.sources-archived;
+    enabled: !Bridge.busy && !Bridge.sources-deleted && !Bridge.sources-archived;
     toggled(value) => { Bridge.delete-sources-toggled(value); }
 }
 

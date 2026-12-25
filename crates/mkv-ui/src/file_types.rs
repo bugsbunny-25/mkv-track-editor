@@ -1,11 +1,19 @@
 //! Which files the app can open. Everything is edited with MKVToolNix
 //! (`mkvpropedit` only understands Matroska), so only Matroska video is
 //! accepted; other video containers are recognised just to explain why
-//! they're turned away.
+//! they're turned away. Archives are opened for the MKV files inside them.
+
+use mkv_types::is_archive_name;
 
 /// Extensions of files the app opens (lowercase, no dot). Shared by the
 /// desktop Open dialog filter and drag-and-drop.
 pub const SUPPORTED_EXTENSIONS: &[&str] = &["mkv"];
+
+/// Every extension the Open dialog offers: MKV files and archives (`001` is
+/// the first volume of a split one).
+pub fn openable_extensions() -> Vec<&'static str> {
+    SUPPORTED_EXTENSIONS.iter().copied().chain(["zip", "7z", "rar", "tar", "001"]).collect()
+}
 
 /// Video containers we recognise but can't edit.
 const OTHER_VIDEO_EXTENSIONS: &[&str] = &[
@@ -16,6 +24,8 @@ const OTHER_VIDEO_EXTENSIONS: &[&str] = &[
 pub enum FileKind {
     /// Matroska video — can be opened.
     Supported,
+    /// An archive that may hold MKV files — can be opened.
+    Archive,
     /// A video, but not in a container we can edit.
     OtherVideo,
     NotVideo,
@@ -23,7 +33,7 @@ pub enum FileKind {
 
 impl FileKind {
     pub fn is_supported(self) -> bool {
-        self == FileKind::Supported
+        matches!(self, FileKind::Supported | FileKind::Archive)
     }
 }
 
@@ -40,6 +50,8 @@ pub fn classify(path: &str) -> FileKind {
     let ext = ext.to_ascii_lowercase();
     if SUPPORTED_EXTENSIONS.contains(&ext.as_str()) {
         FileKind::Supported
+    } else if is_archive_name(name) {
+        FileKind::Archive
     } else if OTHER_VIDEO_EXTENSIONS.contains(&ext.as_str()) {
         FileKind::OtherVideo
     } else {
@@ -77,11 +89,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn only_matroska_is_supported() {
+    fn only_matroska_and_archives_are_supported() {
         assert_eq!(classify("/movies/Dune.Part.Two.2024.mkv"), FileKind::Supported);
         assert_eq!(classify("C:\\Movies\\LOUD.MKV"), FileKind::Supported);
         assert_eq!(classify("clip.mp4"), FileKind::OtherVideo);
         assert_eq!(classify("/a/b/episode.M2TS"), FileKind::OtherVideo);
+        assert_eq!(classify("/movies/pack.zip"), FileKind::Archive);
+        assert_eq!(classify("/movies/pack.part1.rar"), FileKind::Archive);
+        assert_eq!(classify("/movies/pack.part2.rar"), FileKind::NotVideo, "opened through its first volume");
         assert_eq!(classify("notes.txt"), FileKind::NotVideo);
         assert_eq!(classify("/movies/Season 1"), FileKind::NotVideo, "folders have no extension");
         assert_eq!(classify("/movies/.mkv"), FileKind::NotVideo, "dotfile, not an extension");

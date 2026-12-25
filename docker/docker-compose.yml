@@ -25,6 +25,9 @@ services:
       MKV_LIBRARY_ROOTS: library=/data/library
       MKV_OUTPUT_ROOT: /data/output
       MKV_CONFIG_DIR: /config
+      # MKV files inside archives are extracted here while they're open (in
+      # full, so it needs room); defaults to /tmp inside the container.
+      # MKV_EXTRACT_DIR: /data/output/.extracted
       PORT: "8080"
       RUST_LOG: info
     restart: unless-stopped

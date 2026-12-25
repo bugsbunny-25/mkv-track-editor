@@ -2,8 +2,9 @@ mod backend;
 mod file_drop;
 
 use backend::DesktopBackend;
-use mkv_core::{config_store, ToolPaths};
+use mkv_core::{archive, config_store, Archives, ToolPaths};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// `MKV_CONFIG_DIR` if set, else the OS config directory
 /// (e.g. `~/Library/Application Support/mkv-track-editor` on macOS,
@@ -15,6 +16,18 @@ fn config_dir() -> PathBuf {
     directories::ProjectDirs::from("", "", "mkv-track-editor")
         .map(|d| d.config_dir().to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Where MKV files inside archives are extracted while they're open:
+/// `MKV_EXTRACT_DIR` if set, else the OS cache directory. Not the temporary
+/// directory, which on Linux is often in RAM, too small for a movie.
+fn extract_dir() -> PathBuf {
+    if let Some(dir) = std::env::var_os("MKV_EXTRACT_DIR") {
+        return PathBuf::from(dir);
+    }
+    directories::ProjectDirs::from("", "", "mkv-track-editor")
+        .map(|d| d.cache_dir().to_path_buf())
+        .unwrap_or_else(|| std::env::temp_dir().join("mkv-track-editor"))
 }
 
 /// Apps started from Finder or the Dock get a bare PATH (/usr/bin:/bin:…),
@@ -78,12 +91,15 @@ fn main() {
 
     let config_path = config_store::config_file(&config_dir());
     tracing::info!(config = %config_path.display(), "using settings file");
-    let backend = DesktopBackend::new(rt.handle().clone(), tools, config_path);
+    // Optional: without 7-Zip, only opening archives fails, with a message.
+    let archives = Arc::new(Archives::new(archive::sevenzip_from_env(), extract_dir()));
+    let backend = DesktopBackend::new(rt.handle().clone(), tools, archives.clone(), config_path);
 
     let result = mkv_ui::App::new(backend).and_then(|app| {
         file_drop::install(&app);
         app.run()
     });
+    archives.clear();
     if let Err(e) = result {
         tracing::error!(error = %e, "UI exited with an error");
         std::process::exit(1);

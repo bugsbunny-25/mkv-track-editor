@@ -5,10 +5,10 @@ use axum::extract::{Path, Query, State};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::Json;
 use futures_util::stream::{self, Stream, StreamExt};
-use mkv_core::config_store;
+use mkv_core::{config_store, SourceFile};
 use mkv_profiles::AppConfig;
 use mkv_types::{
-    ApiError, AttachmentInfo, DirListing, FileAnalysis, JobId, JobOutcome, JobPhase, JobProgress, MuxInput, MuxPlan,
+    archive_member_path, split_archive_path, ApiError, AttachmentInfo, DirEntry, DirListing, FileAnalysis, JobId, JobOutcome, JobPhase, JobProgress, MuxInput, MuxPlan,
     MuxTrack, RemuxPlan, RootInfo, TrackEdit,
 };
 use serde::{Deserialize, Serialize};
@@ -16,6 +16,13 @@ use std::convert::Infallible;
 use std::future::Future;
 use std::path::{Path as StdPath, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
+
+/// Archives checked at once while listing a folder.
+const ARCHIVE_CHECKS: usize = 8;
+
+/// An archive that takes longer to check is listed unchecked.
+const ARCHIVE_CHECK_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub async fn list_volumes(State(state): State<AppState>) -> Json<Vec<RootInfo>> {
     Json(state.volumes.list_roots())
@@ -27,20 +34,56 @@ pub struct BrowseQuery {
     path: String,
 }
 
+/// Lists a folder, or the MKV files (at any depth) of an archive. In a
+/// folder, archives without MKV files are left out.
 pub async fn browse(
     State(state): State<AppState>,
     Path(root_id): Path<String>,
     Query(q): Query<BrowseQuery>,
 ) -> Result<Json<DirListing>, AppError> {
-    let volumes = state.volumes.clone();
-    let root_id_for_task = root_id.clone();
-    let path_for_task = q.path.clone();
-    let entries = spawn_blocking_flatten(move || volumes.list_dir(&root_id_for_task, &path_for_task)).await?;
+    let abs_path = resolve_path(&state, &root_id, &q.path).await?;
+    let entries = if abs_path.is_file() {
+        let members = state.archives.list_mkvs(&abs_path).await?;
+        members
+            .into_iter()
+            .map(|member| DirEntry {
+                path: archive_member_path(&q.path, &member),
+                name: member,
+                is_dir: false,
+                is_archive: false,
+                size: None,
+            })
+            .collect()
+    } else {
+        let volumes = state.volumes.clone();
+        let root_id = root_id.clone();
+        let path = q.path.clone();
+        let entries = spawn_blocking_flatten(move || volumes.list_dir(&root_id, &path)).await?;
+        without_archives_lacking_mkvs(&state, &abs_path, entries).await
+    };
     Ok(Json(DirListing {
         root_id,
         path: q.path,
         entries,
     }))
+}
+
+/// Drops the archives known to hold no MKV file. One that can't be checked
+/// (damaged, encrypted, no 7-Zip) stays, so opening it tells the user why.
+async fn without_archives_lacking_mkvs(state: &AppState, dir: &StdPath, entries: Vec<DirEntry>) -> Vec<DirEntry> {
+    stream::iter(entries)
+        .map(|entry| async move {
+            let keep = !entry.is_archive || {
+                let archive = dir.join(&entry.name);
+                let check = tokio::time::timeout(ARCHIVE_CHECK_TIMEOUT, state.archives.list_mkvs(&archive));
+                !matches!(check.await, Ok(Ok(members)) if members.is_empty())
+            };
+            keep.then_some(entry)
+        })
+        .buffered(ARCHIVE_CHECKS)
+        .filter_map(|entry| async move { entry })
+        .collect()
+        .await
 }
 
 /// Permanently deletes one Matroska file from a root. Only `.mkv` files can
@@ -53,6 +96,9 @@ pub async fn delete_file(
     let file_name = q.path.rsplit('/').next().unwrap_or_default().to_string();
     if !file_name.to_ascii_lowercase().ends_with(".mkv") {
         return Err(AppError::bad_request("only .mkv files can be deleted"));
+    }
+    if split_archive_path(&q.path).is_some() {
+        return Err(AppError::bad_request("files inside an archive can't be deleted"));
     }
     let volumes = state.volumes.clone();
     let path = q.path.clone();
@@ -77,7 +123,7 @@ pub async fn delete_file(
 }
 
 #[derive(Deserialize)]
-pub struct AnalyzeRequest {
+pub struct SourceRequest {
     root_id: String,
     path: String,
 }
@@ -87,11 +133,42 @@ pub struct AnalyzeRequest {
 /// container filesystem layout reaches the client.
 pub async fn analyze(
     State(state): State<AppState>,
-    Json(req): Json<AnalyzeRequest>,
+    Json(req): Json<SourceRequest>,
 ) -> Result<Json<FileAnalysis>, AppError> {
-    let abs_path = resolve_source(&state, &req.root_id, &req.path).await?;
-    let result = mkv_core::analyze(state.runner.as_ref(), &abs_path).await?;
+    let source = resolve_source(&state, &req.root_id, &req.path).await?;
+    let result = mkv_core::analyze(state.runner.as_ref(), source.path()).await?;
     Ok(Json(result))
+}
+
+/// Starts extracting a file of an archive, watched like any other job, so
+/// that a long extraction shows progress and can be cancelled. The requests
+/// that then use the file find it extracted.
+pub async fn extract(
+    State(state): State<AppState>,
+    Json(req): Json<SourceRequest>,
+) -> Result<Json<SubmitJobResponse>, AppError> {
+    let (archive, member) = resolve_member(&state, &req.root_id, &req.path).await?;
+    let job_id = JobId::new();
+    let entry = state.jobs.create(job_id.clone());
+    let sink = progress_sink(&entry);
+    let archives = state.archives.clone();
+    tokio::spawn(run_job(entry, async move {
+        let on_progress = Box::new(move |percent| sink(running(percent)));
+        archives.open(&archive, Some(&member), on_progress).await?;
+        Ok(JobOutcome { output_path: String::new(), in_place: false })
+    }));
+    Ok(Json(SubmitJobResponse { job_id }))
+}
+
+/// Tells that a client no longer needs a file extracted from an archive.
+pub async fn release_extracted(
+    State(state): State<AppState>,
+    Path(root_id): Path<String>,
+    Query(q): Query<BrowseQuery>,
+) -> Result<(), AppError> {
+    let (archive, member) = resolve_member(&state, &root_id, &q.path).await?;
+    state.archives.release(&archive, &member);
+    Ok(())
 }
 
 pub async fn get_config(State(state): State<AppState>) -> Result<Json<AppConfig>, AppError> {
@@ -130,14 +207,14 @@ pub async fn submit_job(
     State(state): State<AppState>,
     Json(req): Json<SubmitJobRequest>,
 ) -> Result<Json<SubmitJobResponse>, AppError> {
-    let source_path = resolve_source(&state, &req.root_id, &req.source_path).await?;
+    let source = resolve_source(&state, &req.root_id, &req.source_path).await?;
 
     let volumes = state.volumes.clone();
     let output_rel = req.output_path.clone();
     let output_path = spawn_blocking_flatten(move || volumes.resolve_output(&output_rel)).await?;
 
     let plan = RemuxPlan {
-        source_path: source_path.to_string_lossy().into_owned(),
+        source_path: source.path().to_string_lossy().into_owned(),
         output_path: output_path.to_string_lossy().into_owned(),
         kept_track_order: req.kept_track_order,
         edits: req.edits,
@@ -152,6 +229,8 @@ pub async fn submit_job(
     let runner = state.runner.clone();
     let sink = progress_sink(&entry);
     tokio::spawn(run_job(entry, async move {
+        // Keeps a file extracted from an archive until the job is done.
+        let _source = source;
         mkv_core::execute_plan(runner.as_ref(), &original, &plan, sink).await
     }));
 
@@ -181,13 +260,15 @@ pub async fn submit_mux(
 ) -> Result<Json<SubmitJobResponse>, AppError> {
     let mut inputs = Vec::with_capacity(req.inputs.len());
     let mut originals = Vec::with_capacity(req.inputs.len());
+    let mut sources = Vec::with_capacity(req.inputs.len());
     for input in req.inputs {
-        let path = resolve_source(&state, &input.root_id, &input.path).await?;
-        originals.push(mkv_core::probe(state.runner.as_ref(), &path).await?);
+        let source = resolve_source(&state, &input.root_id, &input.path).await?;
+        originals.push(mkv_core::probe(state.runner.as_ref(), source.path()).await?);
         inputs.push(MuxInput {
-            source_path: path.to_string_lossy().into_owned(),
+            source_path: source.path().to_string_lossy().into_owned(),
             remove_attachments: input.remove_attachments,
         });
+        sources.push(source);
     }
 
     let volumes = state.volumes.clone();
@@ -206,6 +287,8 @@ pub async fn submit_mux(
     let runner = state.runner.clone();
     let sink = progress_sink(&entry);
     tokio::spawn(run_job(entry, async move {
+        // Keeps files extracted from archives until the job is done.
+        let _sources = sources;
         mkv_core::execute_mux(runner.as_ref(), &originals, &plan, sink).await
     }));
 
@@ -217,16 +300,14 @@ fn progress_sink(entry: &Arc<JobEntry>) -> Box<dyn Fn(JobProgress) + Send + Sync
     Box::new(move |p: JobProgress| entry.publish(p))
 }
 
+fn running(percent: u8) -> JobProgress {
+    JobProgress { phase: JobPhase::Running, percent, message: None, output_path: None, in_place: false }
+}
+
 /// Runs a job's work, publishing its outcome; cancelling the job drops the
 /// work, which kills the tool process.
 async fn run_job(entry: Arc<JobEntry>, work: impl Future<Output = Result<JobOutcome, mkv_core::CoreError>>) {
-    entry.publish(JobProgress {
-        phase: JobPhase::Running,
-        percent: 0,
-        message: None,
-        output_path: None,
-        in_place: false,
-    });
+    entry.publish(running(0));
 
     let outcome = tokio::select! {
         r = work => r.map_err(|e| ApiError::new("remux_failed", e.to_string())),
@@ -293,7 +374,24 @@ pub async fn cancel_job(State(state): State<AppState>, Path(id): Path<String>) -
     Ok(())
 }
 
-async fn resolve_source(state: &AppState, root_id: &str, path: &str) -> Result<PathBuf, AppError> {
+/// The file at a client's path, extracted first when it's in an archive.
+async fn resolve_source(state: &AppState, root_id: &str, path: &str) -> Result<SourceFile, AppError> {
+    if split_archive_path(path).is_none() {
+        return Ok(resolve_path(state, root_id, path).await?.into());
+    }
+    let (archive, member) = resolve_member(state, root_id, path).await?;
+    Ok(state.archives.open(&archive, Some(&member), Box::new(|_| {})).await?)
+}
+
+/// The archive (inside its root) and the member a client's path names. The
+/// member is only ever looked up in the archive's listing.
+async fn resolve_member(state: &AppState, root_id: &str, path: &str) -> Result<(PathBuf, String), AppError> {
+    let (archive, member) =
+        split_archive_path(path).ok_or_else(|| AppError::bad_request("not a file inside an archive"))?;
+    Ok((resolve_path(state, root_id, archive).await?, member.to_string()))
+}
+
+async fn resolve_path(state: &AppState, root_id: &str, path: &str) -> Result<PathBuf, AppError> {
     let volumes = state.volumes.clone();
     let root_id = root_id.to_string();
     let path = path.to_string();

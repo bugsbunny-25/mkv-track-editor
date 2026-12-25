@@ -32,6 +32,9 @@ pub enum CoreError {
     #[error("remux plan is invalid: {0}")]
     InvalidPlan(String),
 
+    #[error("{0}")]
+    Archive(String),
+
     #[error("configuration error: {0}")]
     Config(String),
 

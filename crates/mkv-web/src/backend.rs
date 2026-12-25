@@ -111,6 +111,34 @@ impl Backend for WebBackend {
         spawn_and_deliver(cb, async move { post_json("/api/analyze", &Req { root_id, path }).await });
     }
 
+    fn submit_extract(&self, source: SourceRef, cb: UiCallback<JobId>) {
+        let SourceRef::ServerPath { root_id, path } = source else {
+            cb(Err(UiError::new("invalid source for web backend")));
+            return;
+        };
+        #[derive(Serialize)]
+        struct Req {
+            root_id: String,
+            path: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct Resp {
+            job_id: JobId,
+        }
+        spawn_and_deliver(cb, async move {
+            let resp: Resp = post_json("/api/extract", &Req { root_id, path }).await?;
+            Ok(resp.job_id)
+        });
+    }
+
+    fn release(&self, source: SourceRef) {
+        let SourceRef::ServerPath { root_id, path } = source else { return };
+        wasm_bindgen_futures::spawn_local(async move {
+            let url = format!("/api/extracted/{root_id}");
+            let _ = Request::delete(&url).query([("path", path.as_str())]).send().await;
+        });
+    }
+
     fn pick_save_path(&self, _source: &SourceRef, _suggested_name: String, cb: UiCallback<Option<SourceRef>>) {
         cb(Err(UiError::new("native file dialogs are not available in the browser")));
     }
